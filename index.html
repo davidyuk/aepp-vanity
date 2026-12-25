@@ -1,10 +1,13 @@
 <!DOCTYPE html>
-<html lang="ru">
+<html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>æpp Vanity — Красивые адреса æternity (WebGPU / CPU)</title>
-  <meta name="description" content="100% локальный генератор красивых криптовалютных адресов æternity (ak_ / sk_) с ускорением через WebGPU, оценкой времени, масками и словарём английских слов." />
+  <title>æpp Vanity — Vanity Address Generator (WebGPU / CPU)</title>
+  <meta name="description" content="100% client-side æternity vanity address generator (ak_ / sk_) with WebGPU acceleration, ETA estimation, masks, and an English word dictionary." />
+  <meta property="og:type" content="website" />
+  <meta property="og:title" content="æpp Vanity — æternity Vanity Address Generator" />
+  <meta property="og:description" content="Generate vanity æternity ak_ / sk_ addresses locally in your browser with WebGPU acceleration, live ETA estimation, masks, and an English word dictionary." />
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%23f7296e'/><text x='16' y='22' text-anchor='middle' font-family='sans-serif' font-weight='800' font-size='17' fill='white'>æ</text></svg>" />
   <link rel="stylesheet" href="styles.css" />
   <script src="js/i18n.js"></script>
@@ -20,7 +23,7 @@
         <div class="logo" aria-hidden="true">æ</div>
         <div>
           <h1>æpp Vanity</h1>
-          <p class="subtitle" data-i18n-html="subtitleHtml">Генерация красивых адресов <code>ak_</code> и ключей <code>sk_</code> æternity — локально в браузере</p>
+          <p class="subtitle" data-i18n-html="subtitleHtml">Generate vanity æternity <code>ak_</code> addresses &amp; <code>sk_</code> keys — locally in your browser</p>
         </div>
       </div>
       <div class="header-badges">
@@ -28,38 +31,38 @@
           <button type="button" class="lang-btn" data-lang="ru">RU</button>
           <button type="button" class="lang-btn" data-lang="en">EN</button>
         </div>
-        <span class="badge badge-safe" data-i18n-title="badgeLocalTitle" title="Нет запросов на сервер — все ключи генерируются только на вашем устройстве">
-          <span class="dot"></span> <span data-i18n="badgeLocal">100% локально</span>
+        <span class="badge badge-safe" data-i18n-title="badgeLocalTitle" title="Zero server requests — all keys are generated exclusively on your device">
+          <span class="dot"></span> <span data-i18n="badgeLocal">100% local</span>
         </span>
         <span id="gpuStatusBadge" class="badge badge-muted">
-          <span class="dot"></span> Проверка WebGPU…
+          <span class="dot"></span> Checking WebGPU…
         </span>
       </div>
     </header>
 
     <!-- Engine & Benchmark Bar -->
-    <section class="card engine-bar" data-i18n-aria="engineAria" aria-label="Настройки движка и производительности">
+    <section class="card engine-bar" data-i18n-aria="engineAria" aria-label="Engine and performance settings">
       <div class="engine-group">
-        <label for="engineSelect" class="field-label-inline" data-i18n="engineLabel">Движок</label>
+        <label for="engineSelect" class="field-label-inline" data-i18n="engineLabel">Engine</label>
         <select id="engineSelect" class="select">
-          <option value="auto" data-i18n="engineAuto">Авто (WebGPU если доступен)</option>
+          <option value="auto" data-i18n="engineAuto">Auto (WebGPU if available)</option>
           <option value="gpu" data-i18n="engineGpu">WebGPU (GPU)</option>
           <option value="cpu" data-i18n="engineCpu">CPU (Web Workers)</option>
         </select>
       </div>
 
       <div class="engine-group" id="threadsControl">
-        <label for="threadsRange" class="field-label-inline"><span data-i18n="threadsLabel">Потоки CPU:</span> <strong id="threadsValue">4</strong></label>
+        <label for="threadsRange" class="field-label-inline"><span data-i18n="threadsLabel">CPU threads:</span> <strong id="threadsValue">4</strong></label>
         <input type="range" id="threadsRange" min="1" max="16" value="4" class="range" />
       </div>
 
       <div class="engine-metrics">
         <div class="metric-pill">
-          <span class="metric-label" data-i18n="speedLabel">Скорость</span>
-          <span class="metric-value" id="benchRateText">замер…</span>
+          <span class="metric-label" data-i18n="speedLabel">Speed</span>
+          <span class="metric-value" id="benchRateText">measuring…</span>
         </div>
-        <button id="btnBenchmark" class="btn btn-ghost btn-sm" type="button" data-i18n="btnBenchmark" data-i18n-title="btnBenchmarkTitle" title="Перемерить скорость CPU и WebGPU">
-          Замерить скорость
+        <button id="btnBenchmark" class="btn btn-ghost btn-sm" type="button" data-i18n="btnBenchmark" data-i18n-title="btnBenchmarkTitle" title="Re-measure CPU and WebGPU throughput">
+          Benchmark
         </button>
       </div>
     </section>
@@ -69,89 +72,89 @@
       <!-- Left Column: Pattern Builder -->
       <main class="card builder-card">
         <!-- Mode Tabs -->
-        <div class="tabs" role="tablist" data-i18n-aria="tabsAria" aria-label="Режим задания шаблона">
-          <button class="tab active" role="tab" data-mode="parts" aria-selected="true" type="button" data-i18n="tabParts">По частям</button>
-          <button class="tab" role="tab" data-mode="dictionary" aria-selected="false" type="button" data-i18n="tabDict">Словарь EN / NSFW</button>
-          <button class="tab" role="tab" data-mode="mask" aria-selected="false" type="button" data-i18n="tabMask">Маска</button>
+        <div class="tabs" role="tablist" data-i18n-aria="tabsAria" aria-label="Pattern matching mode">
+          <button class="tab active" role="tab" data-mode="parts" aria-selected="true" type="button" data-i18n="tabParts">By parts</button>
+          <button class="tab" role="tab" data-mode="dictionary" aria-selected="false" type="button" data-i18n="tabDict">Dictionary EN / NSFW</button>
+          <button class="tab" role="tab" data-mode="mask" aria-selected="false" type="button" data-i18n="tabMask">Mask</button>
           <button class="tab" role="tab" data-mode="regex" aria-selected="false" type="button" data-i18n="tabRegex">RegExp</button>
         </div>
 
         <!-- Mode: Parts -->
         <div class="tab-panel active" id="panel-parts" role="tabpanel">
-          <div class="anatomy-preview" data-i18n-aria="anatomyAria" aria-label="Превью структуры адреса">
+          <div class="anatomy-preview" data-i18n-aria="anatomyAria" aria-label="Address structure preview">
             <span class="anat-static">ak_</span>
-            <span class="anat-slot anat-prefix" id="prevPrefix">начало</span>
+            <span class="anat-slot anat-prefix" id="prevPrefix">start</span>
             <span class="anat-dots">····</span>
-            <span class="anat-slot anat-contains" id="prevContains">внутри</span>
+            <span class="anat-slot anat-contains" id="prevContains">middle</span>
             <span class="anat-dots">····</span>
-            <span class="anat-slot anat-suffix" id="prevSuffix">конец</span>
+            <span class="anat-slot anat-suffix" id="prevSuffix">end</span>
           </div>
 
           <div class="parts-grid">
             <div class="field">
-              <label for="inputPrefix" class="field-label" data-i18n-html="labelPrefixHtml">Начало (после <code>ak_</code>)</label>
-              <input id="inputPrefix" type="text" class="input mono" data-i18n-placeholder="placeholderPrefix" placeholder="например: 2cat" value="2ae" autocomplete="off" spellcheck="false" />
-              <span class="field-hint" data-i18n-html="hintPrefixHtml">~49.4% адресов начинаются с <code>2</code></span>
+              <label for="inputPrefix" class="field-label" data-i18n-html="labelPrefixHtml">Start (after <code>ak_</code>)</label>
+              <input id="inputPrefix" type="text" class="input mono" data-i18n-placeholder="placeholderPrefix" placeholder="e.g. 2cat" value="2ae" autocomplete="off" spellcheck="false" />
+              <span class="field-hint" data-i18n-html="hintPrefixHtml">~49.4% of addresses start with <code>2</code></span>
             </div>
             <div class="field">
-              <label for="inputContains" class="field-label" data-i18n="labelContains">В середине (где угодно)</label>
-              <input id="inputContains" type="text" class="input mono" data-i18n-placeholder="placeholderContains" placeholder="например: love" autocomplete="off" spellcheck="false" />
-              <span class="field-hint" data-i18n="hintContains">Подстрока в любой позиции</span>
+              <label for="inputContains" class="field-label" data-i18n="labelContains">Middle (anywhere)</label>
+              <input id="inputContains" type="text" class="input mono" data-i18n-placeholder="placeholderContains" placeholder="e.g. love" autocomplete="off" spellcheck="false" />
+              <span class="field-hint" data-i18n="hintContains">Substring at any position</span>
             </div>
             <div class="field">
-              <label for="inputSuffix" class="field-label" data-i18n="labelSuffix">Конец адреса</label>
-              <input id="inputSuffix" type="text" class="input mono" data-i18n-placeholder="placeholderSuffix" placeholder="например: 777" autocomplete="off" spellcheck="false" />
-              <span class="field-hint" data-i18n="hintSuffix">Последние символы</span>
+              <label for="inputSuffix" class="field-label" data-i18n="labelSuffix">End of address</label>
+              <input id="inputSuffix" type="text" class="input mono" data-i18n-placeholder="placeholderSuffix" placeholder="e.g. 777" autocomplete="off" spellcheck="false" />
+              <span class="field-hint" data-i18n="hintSuffix">Trailing characters</span>
             </div>
           </div>
 
           <div class="chips-row">
-            <span class="chips-label" data-i18n="examplesLabel">Примеры:</span>
+            <span class="chips-label" data-i18n="examplesLabel">Examples:</span>
             <button type="button" class="chip" data-preset="parts" data-prefix="2ae" data-contains="" data-suffix="">ak_2ae…</button>
             <button type="button" class="chip" data-preset="parts" data-prefix="2cat" data-contains="" data-suffix="">ak_2cat…</button>
             <button type="button" class="chip" data-preset="parts" data-prefix="2win" data-contains="" data-suffix="">ak_2win…</button>
             <button type="button" class="chip" data-preset="parts" data-prefix="" data-contains="" data-suffix="777">…777</button>
             <button type="button" class="chip" data-preset="parts" data-prefix="2" data-contains="fuck" data-suffix="">ak_2…fuck…</button>
             <button type="button" class="chip" data-preset="parts" data-prefix="2a" data-contains="" data-suffix="z">ak_2a…z</button>
-            <button type="button" class="chip chip-danger" id="btnFixBase58" data-i18n="btnFixBase58" hidden>Исправить символы</button>
+            <button type="button" class="chip chip-danger" id="btnFixBase58" data-i18n="btnFixBase58" hidden>Fix characters</button>
           </div>
         </div>
 
         <!-- Mode: Dictionary -->
         <div class="tab-panel" id="panel-dictionary" role="tabpanel">
           <div class="field">
-            <span class="field-label" data-i18n="dictWhereLabel">Где искать слово из словаря</span>
+            <span class="field-label" data-i18n="dictWhereLabel">Where to match dictionary words</span>
             <div class="segmented" id="dictPosGroup">
-              <button type="button" class="seg-btn active" data-pos="prefix1" data-i18n-html="dictPosPrefix1Html">После <code>ak_?</code> <span class="seg-tag">×55 быстрее</span></button>
-              <button type="button" class="seg-btn" data-pos="prefix" data-i18n-html="dictPosPrefixHtml">Сразу после <code>ak_</code></button>
-              <button type="button" class="seg-btn" data-pos="suffix" data-i18n="dictPosSuffix">В конце</button>
-              <button type="button" class="seg-btn" data-pos="contains" data-i18n="dictPosContains">Где угодно</button>
+              <button type="button" class="seg-btn active" data-pos="prefix1" data-i18n-html="dictPosPrefix1Html">After <code>ak_?</code> <span class="seg-tag">×55 faster</span></button>
+              <button type="button" class="seg-btn" data-pos="prefix" data-i18n-html="dictPosPrefixHtml">Right after <code>ak_</code></button>
+              <button type="button" class="seg-btn" data-pos="suffix" data-i18n="dictPosSuffix">At the end</button>
+              <button type="button" class="seg-btn" data-pos="contains" data-i18n="dictPosContains">Anywhere</button>
             </div>
           </div>
 
           <div class="field">
-            <span class="field-label" data-i18n="dictCatLabel">Категории английских слов (валидных для Base58)</span>
+            <span class="field-label" data-i18n="dictCatLabel">English word categories (Base58-valid)</span>
             <div class="cat-grid" id="dictCategories"></div>
           </div>
 
           <div class="dict-controls-row">
             <div class="field">
-              <label for="dictMinLen" class="field-label"><span data-i18n="dictMinLen">Мин. длина:</span> <strong id="dictMinLenVal">3</strong></label>
+              <label for="dictMinLen" class="field-label"><span data-i18n="dictMinLen">Min length:</span> <strong id="dictMinLenVal">3</strong></label>
               <input id="dictMinLen" type="range" min="2" max="6" value="3" class="range" />
             </div>
             <div class="field">
-              <label for="dictMaxLen" class="field-label"><span data-i18n="dictMaxLen">Макс. длина:</span> <strong id="dictMaxLenVal">5</strong></label>
+              <label for="dictMaxLen" class="field-label"><span data-i18n="dictMaxLen">Max length:</span> <strong id="dictMaxLenVal">5</strong></label>
               <input id="dictMaxLen" type="range" min="2" max="8" value="5" class="range" />
             </div>
           </div>
 
           <div class="field">
-            <label for="dictCustomWords" class="field-label" data-i18n="dictCustomLabel">Свои слова (через запятую или пробел)</label>
-            <input id="dictCustomWords" type="text" class="input mono" data-i18n-placeholder="dictCustomPlaceholder" placeholder="например: denis, alpha, rekt, bitch" autocomplete="off" spellcheck="false" />
+            <label for="dictCustomWords" class="field-label" data-i18n="dictCustomLabel">Custom words (comma or space separated)</label>
+            <input id="dictCustomWords" type="text" class="input mono" data-i18n-placeholder="dictCustomPlaceholder" placeholder="e.g. denis, alpha, rekt, bitch" autocomplete="off" spellcheck="false" />
           </div>
 
           <details class="word-preview-details">
-            <summary><span data-i18n="dictActiveWordsPrefix">Активные слова (</span><span id="dictWordCount">0</span><span data-i18n="dictActiveWordsSuffix">) — показать список</span></summary>
+            <summary><span data-i18n="dictActiveWordsPrefix">Active words (</span><span id="dictWordCount">0</span><span data-i18n="dictActiveWordsSuffix">) — show list</span></summary>
             <div class="word-cloud" id="dictWordCloud"></div>
           </details>
         </div>
@@ -159,20 +162,20 @@
         <!-- Mode: Mask -->
         <div class="tab-panel" id="panel-mask" role="tabpanel">
           <div class="field">
-            <label for="inputMask" class="field-label" data-i18n-html="maskLabelHtml">Шаблон (маска после <code>ak_</code>)</label>
+            <label for="inputMask" class="field-label" data-i18n-html="maskLabelHtml">Template (mask after <code>ak_</code>)</label>
             <div class="input-with-prefix">
               <span class="input-prefix mono">ak_</span>
               <input id="inputMask" type="text" class="input mono" placeholder="2cat*" value="2??win*" autocomplete="off" spellcheck="false" />
             </div>
           </div>
           <div class="mask-legend">
-            <span><code>*</code> <span data-i18n="maskLegendAny">любые символы</span></span>
-            <span><code>?</code> <span data-i18n="maskLegendOne">1 любой символ Base58</span></span>
-            <span><code>#</code> <span data-i18n-html="maskLegendDigitHtml">цифра <code>1–9</code></span></span>
-            <span><code>@</code> <span data-i18n="maskLegendLetter">буква Base58</span></span>
+            <span><code>*</code> <span data-i18n="maskLegendAny">any characters</span></span>
+            <span><code>?</code> <span data-i18n="maskLegendOne">1 any Base58 char</span></span>
+            <span><code>#</code> <span data-i18n-html="maskLegendDigitHtml">digit <code>1–9</code></span></span>
+            <span><code>@</code> <span data-i18n="maskLegendLetter">Base58 letter</span></span>
           </div>
           <div class="chips-row">
-            <span class="chips-label" data-i18n="examplesLabel">Примеры:</span>
+            <span class="chips-label" data-i18n="examplesLabel">Examples:</span>
             <button type="button" class="chip" data-preset="mask" data-mask="2cat*">2cat*</button>
             <button type="button" class="chip" data-preset="mask" data-mask="2??win*">2??win*</button>
             <button type="button" class="chip" data-preset="mask" data-mask="2##*###">2##*###</button>
@@ -184,7 +187,7 @@
         <!-- Mode: Regex -->
         <div class="tab-panel" id="panel-regex" role="tabpanel">
           <div class="field">
-            <label for="inputRegex" class="field-label" data-i18n-html="regexLabelHtml">Регулярное выражение (применяется к части после <code>ak_</code>)</label>
+            <label for="inputRegex" class="field-label" data-i18n-html="regexLabelHtml">Regular expression (matched against body after <code>ak_</code>)</label>
             <div class="input-with-prefix">
               <span class="input-prefix mono">/</span>
               <input id="inputRegex" type="text" class="input mono" placeholder="^2(cat|dog|ape)" value="^2(cat|dog|ape)" autocomplete="off" spellcheck="false" />
@@ -192,7 +195,7 @@
             </div>
           </div>
           <div class="chips-row">
-            <span class="chips-label" data-i18n="examplesLabel">Примеры:</span>
+            <span class="chips-label" data-i18n="examplesLabel">Examples:</span>
             <button type="button" class="chip" data-preset="regex" data-regex="^2(cat|dog|ape)">^2(cat|dog|ape)</button>
             <button type="button" class="chip" data-preset="regex" data-regex="(777|888|999)$">(777|888|999)$</button>
             <button type="button" class="chip" data-preset="regex" data-regex="^2[1-9]{4}">^2[1-9]{4}</button>
@@ -206,18 +209,18 @@
           <label class="toggle">
             <input type="checkbox" id="chkCaseSensitive" />
             <span class="toggle-track"><span class="toggle-thumb"></span></span>
-            <span class="toggle-label" data-i18n="caseSensitive">Учитывать регистр</span>
+            <span class="toggle-label" data-i18n="caseSensitive">Case-sensitive</span>
           </label>
 
           <div class="output-mode-wrap">
-            <span class="field-label-inline" data-i18n="resultLabel">Результат:</span>
+            <span class="field-label-inline" data-i18n="resultLabel">Output:</span>
             <div class="segmented segmented-compact" id="outputModeGroup">
-              <button type="button" class="seg-btn active" data-out="single" data-i18n="outSingle">Один</button>
-              <button type="button" class="seg-btn" data-out="list" data-i18n="outList">Список</button>
+              <button type="button" class="seg-btn active" data-out="single" data-i18n="outSingle">Single</button>
+              <button type="button" class="seg-btn" data-out="list" data-i18n="outList">List</button>
             </div>
             <div class="target-count-wrap" id="targetCountWrap" hidden>
-              <input type="number" id="inputTargetCount" class="input input-xs mono" min="0" max="1000" value="5" data-i18n-title="targetCountTitle" title="0 = без лимита (до остановки)" />
-              <span class="field-hint-inline" id="targetCountHint" data-i18n="targetCountHint">шт. (0 = ∞)</span>
+              <input type="number" id="inputTargetCount" class="input input-xs mono" min="0" max="1000" value="5" data-i18n-title="targetCountTitle" title="0 = unlimited (until stopped)" />
+              <span class="field-hint-inline" id="targetCountHint" data-i18n="targetCountHint">items (0 = ∞)</span>
             </div>
           </div>
         </div>
@@ -227,14 +230,14 @@
       </main>
 
       <!-- Right Column: Live ETA & Action -->
-      <aside class="card eta-card" data-i18n-aria="etaAria" aria-label="Оценка времени и управление генерацией">
+      <aside class="card eta-card" data-i18n-aria="etaAria" aria-label="Time estimate and generation controls">
         <div class="eta-header">
-          <span class="eta-title" data-i18n="etaTitle">Оценка перед запуском</span>
+          <span class="eta-title" data-i18n="etaTitle">Estimated before start</span>
           <span class="badge badge-info" id="etaStrategyBadge">—</span>
         </div>
 
         <div class="eta-hero">
-          <div class="eta-label" data-i18n="etaHeroLabel">Ожидаемое время (50% шанс)</div>
+          <div class="eta-label" data-i18n="etaHeroLabel">Expected time (50% chance)</div>
           <div class="eta-time" id="etaMedian">—</div>
           <div class="eta-sub" id="etaSummary">—</div>
         </div>
@@ -243,52 +246,52 @@
           <div class="difficulty-fill" id="difficultyFill"></div>
         </div>
         <div class="difficulty-labels">
-          <span data-i18n="diffInstant">мгновенно</span>
-          <span data-i18n="diffSec">сек</span>
-          <span data-i18n="diffMin">мин</span>
-          <span data-i18n="diffHours">часы</span>
-          <span data-i18n="diffForever">вечность</span>
+          <span data-i18n="diffInstant">instant</span>
+          <span data-i18n="diffSec">sec</span>
+          <span data-i18n="diffMin">min</span>
+          <span data-i18n="diffHours">hours</span>
+          <span data-i18n="diffForever">forever</span>
         </div>
 
         <div class="stats-grid">
           <div class="stat-box">
-            <span class="stat-label" data-i18n="statProb">Вероятность</span>
+            <span class="stat-label" data-i18n="statProb">Probability</span>
             <span class="stat-value mono" id="etaOdds">—</span>
           </div>
           <div class="stat-box">
-            <span class="stat-label" data-i18n="statAttempts">Попыток (50%)</span>
+            <span class="stat-label" data-i18n="statAttempts">Attempts (50%)</span>
             <span class="stat-value mono" id="etaAttempts">—</span>
           </div>
           <div class="stat-box">
-            <span class="stat-label" data-i18n="statMean">Среднее (63%)</span>
+            <span class="stat-label" data-i18n="statMean">Average (63%)</span>
             <span class="stat-value mono" id="etaMean">—</span>
           </div>
           <div class="stat-box">
-            <span class="stat-label" data-i18n="stat95">95% шанс за</span>
+            <span class="stat-label" data-i18n="stat95">95% chance in</span>
             <span class="stat-value mono" id="eta95">—</span>
           </div>
         </div>
 
         <div class="action-area">
           <button id="btnStartStop" class="btn btn-primary btn-lg" type="button">
-            Запустить генерацию
+            Start generation
           </button>
           <div class="run-status" id="runStatus" hidden>
             <div class="run-progress-bar">
               <div class="run-progress-fill" id="runProgressFill"></div>
             </div>
             <div class="run-metrics">
-              <span><span data-i18n="runChecked">Проверено:</span> <strong class="mono" id="runChecked">0</strong></span>
-              <span><span data-i18n="runSpeed">Скорость:</span> <strong class="mono" id="runSpeed">0/с</strong></span>
-              <span><span data-i18n="runElapsed">Время:</span> <strong class="mono" id="runElapsed">0.0 с</strong></span>
-              <span><span data-i18n="runChance">Шанс:</span> <strong class="mono" id="runChance">0%</strong></span>
+              <span><span data-i18n="runChecked">Checked:</span> <strong class="mono" id="runChecked">0</strong></span>
+              <span><span data-i18n="runSpeed">Speed:</span> <strong class="mono" id="runSpeed">0/s</strong></span>
+              <span><span data-i18n="runElapsed">Elapsed:</span> <strong class="mono" id="runElapsed">0.0 s</strong></span>
+              <span><span data-i18n="runChance">Chance:</span> <strong class="mono" id="runChance">0%</strong></span>
             </div>
             <div class="speed-chart-box" id="speedChartBox">
               <div class="speed-chart-head">
-                <span data-i18n="chartTitle">Скорость (последние 5 мин)</span>
+                <span data-i18n="chartTitle">Speed (last 5 min)</span>
                 <span class="speed-chart-stats mono" id="speedChartStats">—</span>
               </div>
-              <canvas id="speedChart" height="72" data-i18n-aria="chartAria" aria-label="График скорости генерации за последние 5 минут"></canvas>
+              <canvas id="speedChart" height="72" data-i18n-aria="chartAria" aria-label="Generation speed chart over the last 5 minutes"></canvas>
             </div>
             <div class="wake-status" id="wakeLockStatus" hidden>
               <span class="dot"></span>
@@ -300,26 +303,26 @@
     </div>
 
     <!-- Results -->
-    <section class="card results-card" data-i18n-aria="resultsAria" aria-label="Найденные адреса и ключи">
+    <section class="card results-card" data-i18n-aria="resultsAria" aria-label="Found addresses and keys">
       <div class="results-header">
         <div>
-          <h2><span data-i18n="resultsTitle">Найденные пары</span> <span class="count-badge" id="resultsCount">0</span></h2>
-          <p class="field-hint" data-i18n-html="resultsSubtitleHtml">Формат: адрес <code>ak_...</code> и приватный ключ <code>sk_...</code> (32-byte Ed25519 Base58Check)</p>
+          <h2><span data-i18n="resultsTitle">Found pairs</span> <span class="count-badge" id="resultsCount">0</span></h2>
+          <p class="field-hint" data-i18n-html="resultsSubtitleHtml">Format: <code>ak_...</code> address and <code>sk_...</code> secret key (32-byte Ed25519 Base58Check)</p>
         </div>
         <div class="results-actions">
-          <button type="button" id="btnToggleKeys" class="btn btn-ghost btn-sm" disabled>Показать sk_</button>
-          <button type="button" id="btnCopyAll" class="btn btn-ghost btn-sm" data-i18n="btnCopyAll" disabled>Копировать все</button>
+          <button type="button" id="btnToggleKeys" class="btn btn-ghost btn-sm" disabled>Show sk_</button>
+          <button type="button" id="btnCopyAll" class="btn btn-ghost btn-sm" data-i18n="btnCopyAll" disabled>Copy all</button>
           <button type="button" id="btnExportTxt" class="btn btn-ghost btn-sm" disabled>TXT</button>
           <button type="button" id="btnExportCsv" class="btn btn-ghost btn-sm" disabled>CSV</button>
           <button type="button" id="btnExportJson" class="btn btn-ghost btn-sm" disabled>JSON</button>
-          <button type="button" id="btnClearResults" class="btn btn-ghost btn-sm btn-danger-text" data-i18n="btnClear" disabled>Очистить</button>
+          <button type="button" id="btnClearResults" class="btn btn-ghost btn-sm btn-danger-text" data-i18n="btnClear" disabled>Clear</button>
         </div>
       </div>
 
       <div id="resultsEmpty" class="results-empty">
         <div class="empty-icon" aria-hidden="true">⌘</div>
-        <p data-i18n-html="emptyTitleHtml">Здесь появятся найденные пары <code>ak_</code> — <code>sk_</code></p>
-        <span data-i18n="emptyDesc">Настройте шаблон выше, проверьте оценку времени и нажмите «Запустить генерацию».</span>
+        <p data-i18n-html="emptyTitleHtml">Found <code>ak_</code> — <code>sk_</code> pairs will appear here</p>
+        <span data-i18n="emptyDesc">Configure your pattern above, check the ETA, and click “Start generation”.</span>
       </div>
 
       <div id="resultsList" class="results-list"></div>
@@ -328,41 +331,42 @@
     <!-- Technical & Security Info -->
     <section class="card info-card">
       <details>
-        <summary data-i18n="infoSummary">Как работает ускорение WebGPU, формат ключей æternity и безопасность</summary>
+        <summary data-i18n="infoSummary">How WebGPU acceleration works, æternity key format, and security</summary>
         <div class="info-grid">
           <div>
-            <h3 data-i18n="infoGpuTitle">Ускорение через GPU (WebGPU)</h3>
+            <h3 data-i18n="infoGpuTitle">GPU acceleration (WebGPU)</h3>
             <p data-i18n-html="infoGpuHtml">
-              Встроенный WGSL-шейдер выполняет настоящий <code>SHA-512</code> и умножение точки на кривой
-              <code>Ed25519</code> с предвычисленной таблицей Niels (4-битные окна) и пакетной инверсией
-              Монтгомери прямо на видеокарте. Для поиска по префиксу используется фильтрация по диапазону
-              публичного ключа — без лишнего <code>SHA-256</code> и <code>Base58</code> на GPU.
-              Каждое совпадение с GPU повторно проверяется на CPU перед выводом.
+              The built-in WGSL compute shader runs real <code>SHA-512</code> and <code>Ed25519</code>
+              fixed-base scalar multiplication (8-bit Niels table — just 32 additions, unrolled
+              <code>fe_mul</code>/<code>fe_sq</code>, Montgomery batch inversion, and a double-buffered
+              <code>ping-pong</code> pipeline) on the GPU. Prefixes use binary search over 256-bit pubkey
+              ranges, suffixes use a fast <code>mod 58²</code> pre-filter, and dictionaries use an
+              <code>O(1)</code> 2-char bucket index. Every GPU hit is re-verified on CPU.
             </p>
           </div>
           <div>
-            <h3 data-i18n-html="infoFormatTitleHtml">Точность формата <code>ak_</code> / <code>sk_</code></h3>
+            <h3 data-i18n-html="infoFormatTitleHtml">Exact <code>ak_</code> / <code>sk_</code> format</h3>
             <p data-i18n-html="infoFormatHtml">
-              Генерируются стандартные 32-байтовые Ed25519 seed-ключи с двойным <code>SHA-256</code> checksum
-              и кодированием <code>Base58Check</code>: совместимо с <code>@aeternity/aepp-sdk</code> v14+ и
-              Superhero Wallet. Из алфавита Base58 исключены символы <code>0</code>, <code>O</code>, <code>I</code>, <code>l</code>.
+              Generates standard 32-byte Ed25519 seed keys with double <code>SHA-256</code> checksum
+              and <code>Base58Check</code> encoding, compatible with <code>@aeternity/aepp-sdk</code> v14+ and
+              Superhero Wallet. The Base58 alphabet excludes <code>0</code>, <code>O</code>, <code>I</code>, and <code>l</code>.
             </p>
           </div>
           <div>
-            <h3 data-i18n-html="infoWhy2TitleHtml">Почему <code>ak_2…</code> намного быстрее?</h3>
+            <h3 data-i18n-html="infoWhy2TitleHtml">Why is <code>ak_2…</code> so much faster?</h3>
             <p data-i18n-html="infoWhy2Html">
-              36-байтовая строка (32 байта ключа + 4 байта checksum) почти поровну делится между длиной 50 символов
-              (<strong>48.56%</strong> — все начинаются с <code>2</code>!) и длиной 49 символов (<strong>50.56%</strong> —
-              любая буква/цифра <code>2..z</code> по <strong>0.89%</strong>). Поэтому префикс <code>ak_2cat</code>
-              находится примерно в <strong>55× быстрее</strong>, чем <code>ak_cat</code>.
+              A 36-byte payload (32-byte key + 4-byte checksum) splits roughly evenly between 50-char strings
+              (<strong>48.56%</strong> — all starting with <code>2</code>!) and 49-char strings (<strong>50.56%</strong> —
+              any char <code>2..z</code> at <strong>0.89%</strong> each). So prefix <code>ak_2cat</code>
+              is roughly <strong>55× faster</strong> than <code>ak_cat</code>.
             </p>
           </div>
           <div>
-            <h3 data-i18n="infoSecTitle">Безопасность</h3>
+            <h3 data-i18n="infoSecTitle">Security</h3>
             <p data-i18n-html="infoSecHtml">
-              Страница полностью статична (подходит для GitHub Pages и офлайн-использования). Приватные ключи
-              никогда не покидают браузер. Начальные seed создаются через <code>crypto.getRandomValues</code>.
-              Храните <code>sk_</code> в тайне и не отправляйте крупные суммы без резервной копии.
+              This page is 100% static (ready for GitHub Pages and offline use). Secret keys never leave
+              your browser. Base seeds are generated via <code>crypto.getRandomValues</code>. Keep <code>sk_</code>
+              private and always back it up before sending significant funds.
             </p>
           </div>
         </div>
