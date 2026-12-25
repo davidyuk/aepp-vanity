@@ -504,12 +504,19 @@
       } catch (err) {
         errors.push('Ошибка синтаксиса RegExp: ' + err.message);
       }
+      let isApprox = true;
       if (errors.length === 0) {
-        probability = estimateRegexProbability(expr, caseSensitive);
-        warnings.push('Regex выполняется на CPU (Web Workers). Оценка вероятности приблизительная (Монте-Карло).');
+        const est = estimateRegexProbability(expr, caseSensitive);
+        probability = est.prob;
+        isApprox = !est.exact;
+        warnings.push(
+          est.exact
+            ? 'Regex выполняется на CPU (Web Workers). Вероятность рассчитана точно.'
+            : 'Regex выполняется на CPU (Web Workers). Оценка вероятности приблизительная (Монте-Карло).'
+        );
       }
       return {
-        valid: errors.length === 0,
+        valid: errors.length === 0 && probability > 0,
         mode,
         probability,
         errors,
@@ -517,7 +524,7 @@
         invalidChars,
         canUseGpu: false,
         gpuStrategy: 'none',
-        isApproxProbability: true,
+        isApproxProbability: isApprox,
         summary: '/' + expr + '/' + (caseSensitive ? '' : 'i'),
       };
     }
@@ -536,17 +543,182 @@
   }
 
   /**
-   * Quick Monte-Carlo probability estimate for arbitrary Regexes using
-   * realistic random 36-byte Base58 strings (sampled in <2 ms).
+   * Estimate probability for arbitrary Regexes using:
+   * 1) Exact analytical evaluation for common regex patterns:
+   *    - anchored prefix alternation: ^2(cat|dog|ape), ^(foo|bar)
+   *    - anchored suffix alternation: (777|888|999)$
+   *    - anchored prefix/suffix literals & char classes: ^2[1-9]{4}, ^2[a-z]{3}
+   * 2) Cached fast Monte-Carlo sampling (8,000 realistic 36-byte Base58 strings)
+   *    with a sensible alternation-aware fallback if 0 hits occur.
    */
+  const _regexProbCache = new Map();
+
+  function splitTopLevelAlt(str) {
+    const parts = [];
+    let depth = 0;
+    let inClass = false;
+    let start = 0;
+    for (let i = 0; i < str.length; i++) {
+      const ch = str[i];
+      if (ch === '\\') { i++; continue; }
+      if (inClass) {
+        if (ch === ']') inClass = false;
+        continue;
+      }
+      if (ch === '[') { inClass = true; continue; }
+      if (ch === '(') { depth++; continue; }
+      if (ch === ')') { depth = Math.max(0, depth - 1); continue; }
+      if (ch === '|' && depth === 0) {
+        parts.push(str.slice(start, i));
+        start = i + 1;
+      }
+    }
+    parts.push(str.slice(start));
+    return parts;
+  }
+
+  function expandSimpleAlternations(expr) {
+    // Expand simple non-nested groups like "2(cat|dog|ape)" -> ["2cat", "2dog", "2ape"]
+    // Only expands literal/alnum branches (capped at 64 variants)
+    const topParts = splitTopLevelAlt(expr);
+    if (topParts.length > 1) {
+      let out = [];
+      for (const p of topParts) {
+        const sub = expandSimpleAlternations(p);
+        if (!sub) return null;
+        out.push(...sub);
+        if (out.length > 64) return null;
+      }
+      return out;
+    }
+    const grp = expr.match(/^([A-Za-z0-9]*)\(([^()]+)\)([A-Za-z0-9]*)$/);
+    if (grp) {
+      const pre = grp[1];
+      const inner = grp[2].replace(/^\?:/, '');
+      const post = grp[3];
+      const branches = inner.split('|');
+      if (branches.every((b) => /^[A-Za-z0-9]+$/.test(b)) && branches.length <= 64) {
+        return branches.map((b) => pre + b + post);
+      }
+      return null;
+    }
+    if (/^[A-Za-z0-9]+$/.test(expr)) return [expr];
+    return null;
+  }
+
+  function countBase58MatchingClass(classBody, caseSensitive) {
+    let re;
+    try {
+      re = new RegExp('^[' + classBody + ']$', caseSensitive ? '' : 'i');
+    } catch (_) {
+      return 0;
+    }
+    let hits = 0;
+    for (let i = 0; i < ALPHABET.length; i++) {
+      if (re.test(ALPHABET[i])) hits++;
+    }
+    return hits;
+  }
+
+  function tryExactRegexProbability(expr, caseSensitive) {
+    // 1. Anchored prefix alternation / literal: ^2(cat|dog|ape) or ^(cat|dog) or ^2abc
+    if (expr.startsWith('^') && !expr.endsWith('$')) {
+      const inner = expr.slice(1);
+      const variants = expandSimpleAlternations(inner);
+      if (variants && variants.length > 0) {
+        // Deduplicate prefix-covered variants
+        const sorted = [...variants].sort((a, b) => a.length - b.length);
+        const minimal = [];
+        for (const v of sorted) {
+          const cmp = caseSensitive ? v : v.toLowerCase();
+          if (!minimal.some((m) => cmp.startsWith(caseSensitive ? m : m.toLowerCase()))) {
+            minimal.push(v);
+          }
+        }
+        let sum = 0;
+        for (const v of minimal) {
+          sum += computePrefixProbability(v, caseSensitive, 0);
+        }
+        return { prob: Math.min(1, sum), exact: true };
+      }
+
+      // 2. Anchored prefix + char class + quantifier: ^2[1-9]{4} or ^[1-9]{3}
+      const clsMatch = inner.match(/^([A-Za-z0-9]*)\[([^\]]+)\]\{(\d+)\}$/);
+      if (clsMatch) {
+        const pre = clsMatch[1];
+        const clsHits = countBase58MatchingClass(clsMatch[2], caseSensitive);
+        const rep = parseInt(clsMatch[3], 10);
+        if (clsHits > 0 && rep > 0 && rep <= 50) {
+          let p = pre ? computePrefixProbability(pre, caseSensitive, 0) : 1;
+          if (!pre) {
+            // First char class has non-uniform distribution at index 0
+            let firstP = 0;
+            const clsRe = new RegExp('^[' + clsMatch[2] + ']$', caseSensitive ? '' : 'i');
+            for (let i = 0; i < ALPHABET.length; i++) {
+              if (clsRe.test(ALPHABET[i])) firstP += B58.exactPrefixProbability(ALPHABET[i]);
+            }
+            p = firstP * Math.pow(clsHits / 58, rep - 1);
+          } else {
+            p *= Math.pow(clsHits / 58, rep);
+          }
+          return { prob: Math.min(1, p), exact: true };
+        }
+      }
+    }
+
+    // 3. Anchored suffix alternation / literal: (777|888|999)$ or abc$
+    if (!expr.startsWith('^') && expr.endsWith('$')) {
+      const inner = expr.slice(0, -1);
+      const variants = expandSimpleAlternations(inner);
+      if (variants && variants.length > 0) {
+        const sorted = [...variants].sort((a, b) => a.length - b.length);
+        const minimal = [];
+        for (const v of sorted) {
+          const cmp = caseSensitive ? v : v.toLowerCase();
+          if (!minimal.some((m) => cmp.endsWith(caseSensitive ? m : m.toLowerCase()))) {
+            minimal.push(v);
+          }
+        }
+        let sum = 0;
+        for (const v of minimal) {
+          sum += computeSuffixProbability(v, caseSensitive);
+        }
+        return { prob: Math.min(1, sum), exact: true };
+      }
+    }
+
+    // 4. Unanchored literal alternation: (cat|dog|ape)
+    if (!expr.startsWith('^') && !expr.endsWith('$')) {
+      const variants = expandSimpleAlternations(expr);
+      if (variants && variants.length > 0) {
+        let miss = 1;
+        for (const v of variants) {
+          miss *= 1 - computeContainsProbability(v, caseSensitive);
+        }
+        return { prob: Math.min(1, 1 - miss), exact: true };
+      }
+    }
+
+    return null;
+  }
+
   function estimateRegexProbability(expr, caseSensitive) {
+    const exact = tryExactRegexProbability(expr, caseSensitive);
+    if (exact) return exact;
+
+    const cacheKey = (caseSensitive ? '1:' : '0:') + expr;
+    if (_regexProbCache.has(cacheKey)) {
+      return _regexProbCache.get(cacheKey);
+    }
+
     let re;
     try {
       re = new RegExp(expr, caseSensitive ? '' : 'i');
     } catch (_) {
-      return 0;
+      return { prob: 0, exact: false };
     }
-    const samples = 2500;
+
+    const samples = 8000;
     let hits = 0;
     const buf = new Uint8Array(36);
     const outCodes = new Uint8Array(56);
@@ -558,10 +730,27 @@
       for (let i = 0; i < len; i++) str += String.fromCharCode(outCodes[i]);
       if (re.test(str)) hits++;
     }
-    if (hits > 0) return hits / samples;
-    // Heuristic lower bound if no hit in 2500 samples
-    const cleanLen = expr.replace(/[^A-Za-z0-9]/g, '').length || 4;
-    return Math.pow(1 / (caseSensitive ? 58 : 34), Math.min(cleanLen, 10));
+    if (hits > 0) {
+      const res = { prob: hits / samples, exact: false };
+      _regexProbCache.set(cacheKey, res);
+      return res;
+    }
+
+    // Smarter fallback when 0 hits in 8,000 samples:
+    // take the average branch length instead of concatenating alternation branches!
+    const branches = splitTopLevelAlt(expr);
+    let est = 0;
+    for (const br of branches) {
+      const simplified = br
+        .replace(/^\^|\$$/g, '')
+        .replace(/\(([^()]*)\)/g, (_, g) => g.split('|')[0] || '')
+        .replace(/\[[^\]]+\]/g, 'X');
+      const len = simplified.replace(/[^A-Za-z0-9]/g, '').length || 4;
+      est += Math.pow(1 / (caseSensitive ? 58 : 34), Math.min(len, 12));
+    }
+    const res = { prob: Math.min(1 / (samples * 2), est || 1e-6), exact: false };
+    _regexProbCache.set(cacheKey, res);
+    return res;
   }
 
   /**
