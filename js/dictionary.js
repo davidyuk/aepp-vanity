@@ -16,7 +16,9 @@
     {
       id: 'crypto',
       label: 'Крипта и Web3',
+      labelEn: 'Crypto & Web3',
       description: 'Термины блокчейна, трейдинга и æternity',
+      descriptionEn: 'Blockchain, trading, and æternity terms',
       defaultEnabled: true,
       words: [
         'ae', 'aet', 'eth', 'btc', 'sol', 'bnb', 'trx', 'xrp', 'ada', 'dot', 'uni', 'sui', 'apt', 'ton', 'kas',
@@ -41,7 +43,9 @@
     {
       id: 'nsfw',
       label: 'Нецензурные / NSFW',
+      labelEn: 'Profanity / NSFW',
       description: 'Английский мат, сленг и дерзкие слова (18+)',
+      descriptionEn: 'English profanity, slang & edgy words (18+)',
       defaultEnabled: true,
       isNsfw: true,
       words: [
@@ -73,7 +77,9 @@
     {
       id: 'common',
       label: 'Короткие и крутые слова',
+      labelEn: 'Short & cool words',
       description: 'Узнаваемые английские слова без 0/O/I/l',
+      descriptionEn: 'Recognizable English words without 0/O/I/l',
       defaultEnabled: true,
       words: [
         'hi', 'hey', 'yes', 'yep', 'yay', 'fun', 'sun', 'sky', 'sea', 'ice', 'wow', 'ohh', 'aha', 'yup', 'nah',
@@ -109,7 +115,9 @@
     {
       id: 'tech',
       label: 'IT и киберпанк',
+      labelEn: 'IT & cyberpunk',
       description: 'Хакерский, софтверный и железячный словарь',
+      descriptionEn: 'Hacker, software, and hardware vocabulary',
       defaultEnabled: true,
       words: [
         'dev', 'ops', 'sys', 'bin', 'hex', 'bit', 'byte', 'cpu', 'gpu', 'ram', 'rom', 'ssd', 'hdd', 'usb', 'psu',
@@ -134,7 +142,9 @@
     {
       id: 'animals',
       label: 'Животные и природа',
+      labelEn: 'Animals & nature',
       description: 'Названия зверей, птиц, стихий и растений',
+      descriptionEn: 'Animals, birds, elements, and plants',
       defaultEnabled: true,
       words: [
         'cat', 'cats', 'dog', 'dogs', 'ape', 'apes', 'bat', 'bee', 'bug', 'ant', 'rat', 'pig', 'cow', 'ram', 'yak',

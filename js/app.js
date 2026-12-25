@@ -6,6 +6,8 @@
   const DICT = window.AEDictionary;
   const PATTERN = window.AEPattern;
   const GpuEngine = window.AEGpuEngine;
+  const I18N = window.AEI18n;
+  const t = (key, params) => I18N.t(key, params);
 
   // ==================== State ====================
   const maxCores = Math.max(1, Math.min(32, navigator.hardwareConcurrency || 4));
@@ -138,27 +140,91 @@
 
   function formatRate(rate) {
     if (!Number.isFinite(rate) || rate <= 0) return '—';
-    if (rate >= 1e6) return (rate / 1e6).toFixed(2) + ' М/с';
-    if (rate >= 1e3) return (rate / 1e3).toFixed(rate >= 1e4 ? 0 : 1) + ' тыс./с';
-    return Math.round(rate) + '/с';
+    if (rate >= 1e6) return (rate / 1e6).toFixed(2) + t('rateM');
+    if (rate >= 1e3) return (rate / 1e3).toFixed(rate >= 1e4 ? 0 : 1) + t('rateK');
+    return Math.round(rate) + t('ratePerSec');
+  }
+
+  function updateLangButtons() {
+    const lang = I18N.getLang();
+    document.querySelectorAll('.lang-btn').forEach((btn) => {
+      const active = btn.dataset.lang === lang;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    });
+  }
+
+  function refreshGpuStatusBadge() {
+    if (!state.bench.measured) {
+      els.gpuStatusBadge.className = 'badge badge-muted';
+      els.gpuStatusBadge.innerHTML = '<span class="dot"></span> ' + escapeHtml(t('gpuChecking'));
+      els.gpuStatusBadge.removeAttribute('title');
+      return;
+    }
+    if (state.bench.gpuReady) {
+      els.gpuStatusBadge.className = 'badge badge-gpu';
+      els.gpuStatusBadge.innerHTML =
+        '<span class="dot"></span> ' + escapeHtml(t('gpuReady', { name: state.bench.gpuName || 'GPU' }));
+      els.gpuStatusBadge.title = t('gpuReadyTitle', {
+        prefix: formatRate(state.bench.gpuPrefix),
+        full: formatRate(state.bench.gpuFull),
+      });
+    } else if (!gpuEngine.supported) {
+      els.gpuStatusBadge.className = 'badge badge-info';
+      els.gpuStatusBadge.innerHTML = '<span class="dot"></span> ' + escapeHtml(t('cpuNoWebGpu'));
+      els.gpuStatusBadge.title = t('cpuNoWebGpuTitle');
+    } else {
+      els.gpuStatusBadge.className = 'badge badge-warn';
+      els.gpuStatusBadge.innerHTML = '<span class="dot"></span> ' + escapeHtml(t('cpuMode'));
+      els.gpuStatusBadge.title = state.bench.gpuError || t('reasonUnavailable');
+    }
+  }
+
+  function applyLanguage(lang) {
+    I18N.setLang(lang);
+    updateLangButtons();
+    renderDictionaryCategories();
+    updateDictionaryPreview();
+    refreshGpuStatusBadge();
+    els.btnStartStop.textContent = state.running ? t('btnStop') : t('btnStart');
+    updateAnalysis();
+    updateResultsToolbar();
+    // Update visible text inside existing result rows without re-creating DOM nodes
+    const map = new Map(state.results.map((r) => [r.id, r]));
+    els.resultsList.querySelectorAll('.result-item').forEach((el) => {
+      const item = map.get(el.dataset.id);
+      if (!item) return;
+      const pairBtn = el.querySelector('[data-act="pair"]');
+      const akBtn = el.querySelector('[data-act="ak"]');
+      const skBtn = el.querySelector('[data-act="sk"]');
+      const timeEl = el.querySelector('[data-elapsed]');
+      if (pairBtn) pairBtn.textContent = t('btnCopyPair');
+      if (akBtn) akBtn.textContent = t('btnCopy');
+      if (skBtn) skBtn.textContent = t('btnCopy');
+      if (timeEl) timeEl.textContent = item.elapsedSec.toFixed(2) + ' ' + t('secUnit');
+      updateResultRowReveal(el, item);
+    });
   }
 
   // ==================== Build Dictionary UI ====================
   function renderDictionaryCategories() {
     const cats = DICT.getCategories();
+    const isEn = I18N.getLang() === 'en';
     els.dictCategories.innerHTML = '';
     for (const cat of cats) {
       const card = document.createElement('label');
       const selected = state.enabledCategories.has(cat.id);
+      const label = isEn && cat.labelEn ? cat.labelEn : cat.label;
+      const desc = isEn && cat.descriptionEn ? cat.descriptionEn : cat.description;
       card.className = 'cat-card' + (selected ? ' selected' : '') + (cat.isNsfw ? ' nsfw' : '');
       card.innerHTML =
         '<input type="checkbox" ' + (selected ? 'checked' : '') + ' data-cat="' + escapeHtml(cat.id) + '" />' +
         '<div class="cat-info">' +
           '<div class="cat-title-row">' +
-            '<span class="cat-name">' + escapeHtml(cat.label) + '</span>' +
+            '<span class="cat-name">' + escapeHtml(label) + '</span>' +
             '<span class="cat-count">' + cat.words.length + '</span>' +
           '</div>' +
-          '<div class="cat-desc">' + escapeHtml(cat.description) + '</div>' +
+          '<div class="cat-desc">' + escapeHtml(desc) + '</div>' +
         '</div>';
       const chk = card.querySelector('input');
       chk.addEventListener('change', () => {
@@ -192,7 +258,7 @@
     els.dictWordCloud.innerHTML =
       shown.map((w) => '<span class="word-pill">' + escapeHtml(w) + '</span>').join('') +
       (words.length > maxPreview
-        ? '<span class="word-pill">+ ещё ' + (words.length - maxPreview) + '</span>'
+        ? '<span class="word-pill">' + escapeHtml(t('dictMoreWords', { count: words.length - maxPreview })) + '</span>'
         : '');
   }
 
@@ -249,11 +315,11 @@
     const mid = els.inputContains.value.trim();
     const suf = els.inputSuffix.value.trim();
 
-    els.prevPrefix.textContent = pre || 'начало';
+    els.prevPrefix.textContent = pre || t('slotPrefix');
     els.prevPrefix.classList.toggle('filled', Boolean(pre));
-    els.prevContains.textContent = mid || 'внутри';
+    els.prevContains.textContent = mid || t('slotContains');
     els.prevContains.classList.toggle('filled', Boolean(mid));
-    els.prevSuffix.textContent = suf || 'конец';
+    els.prevSuffix.textContent = suf || t('slotSuffix');
     els.prevSuffix.classList.toggle('filled', Boolean(suf));
   }
 
@@ -289,12 +355,12 @@
     }
     if (state.enginePref === 'gpu' && !state.bench.gpuReady) {
       msgs.push(
-        '<div class="msg msg-warn">WebGPU недоступен (' +
-          escapeHtml(state.bench.gpuError || 'используется CPU') +
-          '). Генерация автоматически пойдёт на CPU.</div>'
+        '<div class="msg msg-warn">' +
+          escapeHtml(t('warnGpuUnavailable', { reason: state.bench.gpuError || t('reasonFallbackCpu') })) +
+          '</div>'
       );
     } else if (state.enginePref === 'gpu' && !analysis.canUseGpu && analysis.valid) {
-      msgs.push('<div class="msg msg-warn">Этот режим использует CPU Web Workers для полной точности.</div>');
+      msgs.push('<div class="msg msg-warn">' + escapeHtml(t('warnGpuModeCpu')) + '</div>');
     }
 
     els.validationBox.innerHTML = msgs.join('');
@@ -311,12 +377,12 @@
 
     if (!analysis.valid || analysis.probability <= 0) {
       els.etaMedian.textContent = '—';
-      els.etaSummary.textContent = analysis.errors[0] || analysis.summary || 'Настройте условие';
+      els.etaSummary.textContent = analysis.errors[0] || analysis.summary || t('etaConfigure');
       els.etaOdds.textContent = '—';
       els.etaAttempts.textContent = '—';
       els.etaMean.textContent = '—';
       els.eta95.textContent = '—';
-      els.etaStrategyBadge.textContent = 'Не задано';
+      els.etaStrategyBadge.textContent = t('etaNotSet');
       els.difficultyFill.style.width = '0%';
       if (!state.running) els.btnStartStop.disabled = true;
       return;
@@ -338,9 +404,9 @@
     els.etaMedian.textContent = (analysis.isApproxProbability ? '~' : '') + PATTERN.formatDuration(sec50);
     els.etaSummary.textContent =
       analysis.summary +
-      (multiplier > 1 ? ' × ' + multiplier + ' шт.' : '') +
-      (state.outputMode === 'list' && state.targetCount === 0 ? ' (до остановки, показано на 1 шт.)' : '');
-    els.etaOdds.textContent = '1 из ' + PATTERN.formatNumber(1 / p);
+      (multiplier > 1 ? ' × ' + multiplier + t('etaPieces') : '') +
+      (state.outputMode === 'list' && state.targetCount === 0 ? t('etaInfiniteHint') : '');
+    els.etaOdds.textContent = t('oddsOneIn', { n: PATTERN.formatNumber(1 / p) });
     els.etaAttempts.textContent = PATTERN.formatNumber(attempts50 * multiplier);
     els.etaMean.textContent = PATTERN.formatDuration(secMean);
     els.eta95.textContent = PATTERN.formatDuration(sec95);
@@ -359,7 +425,7 @@
   // ==================== Benchmark ====================
   async function runBenchmarks() {
     els.btnBenchmark.disabled = true;
-    els.benchRateText.textContent = 'замер…';
+    els.benchRateText.textContent = t('measuring');
 
     // 1. CPU single-thread micro-benchmark inside a temporary worker
     try {
@@ -393,7 +459,7 @@
 
     // 2. WebGPU check & micro-benchmark
     if (gpuEngine.supported) {
-      els.gpuStatusBadge.innerHTML = '<span class="dot"></span> Проверка WebGPU…';
+      els.gpuStatusBadge.innerHTML = '<span class="dot"></span> ' + escapeHtml(t('gpuChecking'));
       try {
         const gpuRes = await gpuEngine.benchmark();
         if (gpuRes) {
@@ -402,34 +468,21 @@
           state.bench.gpuFull = gpuRes.rateFull;
           state.bench.gpuName = gpuRes.adapterName;
           state.bench.gpuError = null;
-          els.gpuStatusBadge.className = 'badge badge-gpu';
-          els.gpuStatusBadge.innerHTML =
-            '<span class="dot"></span> WebGPU: ' + escapeHtml(gpuRes.adapterName || 'готов');
-          els.gpuStatusBadge.title =
-            'GPU скорость: ~' + formatRate(gpuRes.ratePrefix) + ' (префикс) / ~' + formatRate(gpuRes.rateFull) + ' (полный Base58)';
         } else {
           state.bench.gpuReady = false;
-          state.bench.gpuError = gpuEngine.initError || 'недоступен';
-          els.gpuStatusBadge.className = 'badge badge-warn';
-          els.gpuStatusBadge.innerHTML = '<span class="dot"></span> CPU режим';
-          els.gpuStatusBadge.title = state.bench.gpuError;
+          state.bench.gpuError = gpuEngine.initError || t('reasonUnavailable');
         }
       } catch (err) {
         state.bench.gpuReady = false;
         state.bench.gpuError = err.message || String(err);
-        els.gpuStatusBadge.className = 'badge badge-warn';
-        els.gpuStatusBadge.innerHTML = '<span class="dot"></span> CPU режим';
-        els.gpuStatusBadge.title = state.bench.gpuError;
       }
     } else {
       state.bench.gpuReady = false;
-      state.bench.gpuError = 'браузер не поддерживает WebGPU';
-      els.gpuStatusBadge.className = 'badge badge-info';
-      els.gpuStatusBadge.innerHTML = '<span class="dot"></span> CPU (нет WebGPU)';
-      els.gpuStatusBadge.title = 'Для WebGPU используйте Chrome / Edge 113+ или Safari 26+.';
+      state.bench.gpuError = t('reasonNoWebGpu');
     }
 
     state.bench.measured = true;
+    refreshGpuStatusBadge();
     els.btnBenchmark.disabled = false;
     updateAnalysis();
   }
@@ -451,12 +504,12 @@
     state.runStats.foundThisRun = 0;
     state.runStats.lastUiUpdate = 0;
 
-    els.btnStartStop.textContent = 'Остановить';
+    els.btnStartStop.textContent = t('btnStop');
     els.btnStartStop.classList.add('running');
     els.runStatus.hidden = false;
     els.runChecked.textContent = '0';
     els.runSpeed.textContent = '…';
-    els.runElapsed.textContent = '0.0 с';
+    els.runElapsed.textContent = '0.0 ' + t('secUnit');
     els.runChance.textContent = '0%';
     els.runProgressFill.style.width = '0%';
 
@@ -478,7 +531,7 @@
       }).catch((err) => {
         if (!state.running) return;
         console.warn('GPU run error, falling back to CPU:', err);
-        showToast('WebGPU остановлен — переключение на CPU');
+        showToast(t('toastGpuFallback'));
         state.activeEngine = 'cpu';
         startCpuWorkers(cfg);
       });
@@ -544,7 +597,7 @@
       updateAnalysis();
     }
 
-    els.btnStartStop.textContent = 'Запустить генерацию';
+    els.btnStartStop.textContent = t('btnStart');
     els.btnStartStop.classList.remove('running');
   }
 
@@ -576,7 +629,7 @@
     const wantLimit = state.outputMode === 'list' && state.targetCount > 0;
     if (wantSingle || (wantLimit && state.runStats.foundThisRun >= state.targetCount)) {
       stopGeneration();
-      showToast(wantSingle ? 'Адрес найден!' : 'Найдено: ' + state.runStats.foundThisRun + ' шт.');
+      showToast(wantSingle ? t('toastFoundOne') : t('toastFoundMany', { count: state.runStats.foundThisRun }));
     }
   }
 
@@ -587,9 +640,9 @@
     const p = state.runStats.currentProb;
     const chance = p > 0 ? (1 - Math.exp(-p * checked)) * 100 : 0;
 
-    els.runChecked.textContent = checked.toLocaleString('ru-RU');
+    els.runChecked.textContent = checked.toLocaleString(I18N.getLang() === 'ru' ? 'ru-RU' : 'en-US');
     els.runSpeed.textContent = formatRate(speed);
-    els.runElapsed.textContent = dt < 60 ? dt.toFixed(1) + ' с' : PATTERN.formatDuration(dt);
+    els.runElapsed.textContent = dt < 60 ? dt.toFixed(1) + ' ' + t('secUnit') : PATTERN.formatDuration(dt);
     els.runChance.textContent = chance >= 99.9 ? '99.9%' : chance.toFixed(chance < 1 ? 2 : 1) + '%';
     els.runProgressFill.style.width = Math.min(100, chance).toFixed(1) + '%';
   }
@@ -634,7 +687,7 @@
     els.btnExportCsv.disabled = n === 0;
     els.btnExportJson.disabled = n === 0;
     els.btnClearResults.disabled = n === 0;
-    els.btnToggleKeys.textContent = state.showAllKeys ? 'Скрыть sk_' : 'Показать sk_';
+    els.btnToggleKeys.textContent = state.showAllKeys ? t('btnHideKeys') : t('btnShowKeys');
   }
 
   function formatSkDisplay(item) {
@@ -651,7 +704,7 @@
       valEl.classList.toggle('masked', !item.revealed);
     }
     if (eyeBtn) {
-      eyeBtn.textContent = item.revealed ? 'Скрыть' : 'Показать';
+      eyeBtn.textContent = item.revealed ? t('btnHide') : t('btnShow');
     }
   }
 
@@ -664,30 +717,30 @@
         '<div class="result-meta">' +
           '<strong>#' + displayIdx + '</strong>' +
           (item.matched ? '<span class="match-tag">' + escapeHtml(item.matched) + '</span>' : '') +
-          '<span>' + escapeHtml(item.elapsedSec.toFixed(2)) + ' с</span>' +
+          '<span data-elapsed>' + escapeHtml(item.elapsedSec.toFixed(2) + ' ' + t('secUnit')) + '</span>' +
         '</div>' +
-        '<button type="button" class="btn btn-ghost btn-sm" data-act="pair">Копировать пару</button>' +
+        '<button type="button" class="btn btn-ghost btn-sm" data-act="pair">' + escapeHtml(t('btnCopyPair')) + '</button>' +
       '</div>' +
       '<div class="kv-row">' +
         '<span class="kv-key ak">ak_</span>' +
         '<div class="kv-val">' + highlightAddressHtml(item.address, item.highlights) + '</div>' +
         '<div class="kv-btns">' +
-          '<button type="button" class="btn btn-ghost btn-sm" data-act="ak">Копировать</button>' +
+          '<button type="button" class="btn btn-ghost btn-sm" data-act="ak">' + escapeHtml(t('btnCopy')) + '</button>' +
         '</div>' +
       '</div>' +
       '<div class="kv-row">' +
         '<span class="kv-key sk">sk_</span>' +
         '<div class="kv-val' + (item.revealed ? '' : ' masked') + '" data-sk-val>' + escapeHtml(formatSkDisplay(item)) + '</div>' +
         '<div class="kv-btns">' +
-          '<button type="button" class="btn btn-ghost btn-sm" data-act="eye">' + (item.revealed ? 'Скрыть' : 'Показать') + '</button>' +
-          '<button type="button" class="btn btn-ghost btn-sm" data-act="sk">Копировать</button>' +
+          '<button type="button" class="btn btn-ghost btn-sm" data-act="eye">' + escapeHtml(item.revealed ? t('btnHide') : t('btnShow')) + '</button>' +
+          '<button type="button" class="btn btn-ghost btn-sm" data-act="sk">' + escapeHtml(t('btnCopy')) + '</button>' +
         '</div>' +
       '</div>';
 
-    div.querySelector('[data-act="ak"]').addEventListener('click', () => copyText(item.address, 'Адрес скопирован'));
-    div.querySelector('[data-act="sk"]').addEventListener('click', () => copyText(item.secretKey, 'Приватный ключ sk_ скопирован'));
+    div.querySelector('[data-act="ak"]').addEventListener('click', () => copyText(item.address, t('toastCopiedAk')));
+    div.querySelector('[data-act="sk"]').addEventListener('click', () => copyText(item.secretKey, t('toastCopiedSk')));
     div.querySelector('[data-act="pair"]').addEventListener('click', () =>
-      copyText(item.address + '  ' + item.secretKey, 'Пара ak_ / sk_ скопирована')
+      copyText(item.address + '  ' + item.secretKey, t('toastCopiedPair'))
     );
     div.querySelector('[data-act="eye"]').addEventListener('click', () => {
       item.revealed = !item.revealed;
@@ -722,7 +775,7 @@
   async function copyText(text, okMsg) {
     try {
       await navigator.clipboard.writeText(text);
-      showToast(okMsg || 'Скопировано');
+      showToast(okMsg || t('toastCopied'));
     } catch (_) {
       const ta = document.createElement('textarea');
       ta.value = text;
@@ -730,7 +783,7 @@
       ta.select();
       document.execCommand('copy');
       ta.remove();
-      showToast(okMsg || 'Скопировано');
+      showToast(okMsg || t('toastCopied'));
     }
   }
 
@@ -748,6 +801,11 @@
 
   // ==================== Events ====================
   function bindEvents() {
+    // Language switch
+    document.querySelectorAll('.lang-btn').forEach((btn) => {
+      btn.addEventListener('click', () => applyLanguage(btn.dataset.lang));
+    });
+
     // Tabs
     document.querySelectorAll('.tab').forEach((tab) => {
       tab.addEventListener('click', () => {
@@ -790,7 +848,7 @@
       els.inputContains.value = B58.sanitizeBase58(els.inputContains.value);
       els.inputSuffix.value = B58.sanitizeBase58(els.inputSuffix.value);
       updateAnalysis();
-      showToast('Недопустимые символы удалены/заменены');
+      showToast(t('toastFixed'));
     });
 
     // Dictionary controls
@@ -884,7 +942,7 @@
     });
     els.btnCopyAll.addEventListener('click', () => {
       const txt = state.results.map((r) => r.address + '\t' + r.secretKey).join('\n');
-      copyText(txt, 'Скопировано пар: ' + state.results.length);
+      copyText(txt, t('toastCopiedAll', { count: state.results.length }));
     });
     els.btnExportTxt.addEventListener('click', () => {
       const txt = state.results
@@ -918,9 +976,14 @@
   }
 
   // ==================== Init ====================
+  I18N.applyDom();
+  updateLangButtons();
   renderDictionaryCategories();
   updateDictionaryPreview();
   bindEvents();
+  refreshGpuStatusBadge();
+  els.btnStartStop.textContent = t('btnStart');
   updateAnalysis();
+  updateResultsToolbar();
   runBenchmarks();
 })();

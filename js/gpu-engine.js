@@ -780,13 +780,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     async init() {
       if (this.initialized) return true;
       if (!this.supported) {
-        this.initError = 'Браузер не поддерживает WebGPU (попробуйте Chrome/Edge 113+ или Safari 26+).';
+        this.initError = root.AEI18n ? root.AEI18n.t('errGpuUnsupported') : 'WebGPU not supported.';
         return false;
       }
       try {
         this.adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
         if (!this.adapter) {
-          this.initError = 'Не удалось получить WebGPU-адаптер.';
+          this.initError = root.AEI18n ? root.AEI18n.t('errGpuNoAdapter') : 'Failed to acquire WebGPU adapter.';
           return false;
         }
         try {
@@ -822,7 +822,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
           const info = await shaderModule.getCompilationInfo();
           const errs = info.messages.filter((m) => m.type === 'error');
           if (errs.length > 0) {
-            this.initError = 'Ошибка компиляции WGSL: ' + errs.map((e) => e.message).join('; ');
+            this.initError = root.AEI18n
+              ? root.AEI18n.t('errGpuCompile', { msg: errs.map((e) => e.message).join('; ') })
+              : 'WGSL compile error: ' + errs.map((e) => e.message).join('; ');
             console.error(this.initError, errs);
             return false;
           }
@@ -983,7 +985,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       if (!ok) return null;
       const verified = await this.selfTest();
       if (!verified) {
-        this.initError = 'Самопроверка WebGPU шейдера не прошла — переключение на CPU.';
+        this.initError = root.AEI18n ? root.AEI18n.t('errGpuSelfTest') : 'WebGPU self-test failed.';
         return null;
       }
 
@@ -1055,7 +1057,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       }
       const gpuSpec = root.AEPattern.buildGpuFilterSpec(config);
       if (!gpuSpec) {
-        throw new Error('Данный шаблон не поддерживается на GPU — используется CPU.');
+        throw new Error(root.AEI18n ? root.AEI18n.t('errGpuPattern') : 'Pattern not supported on GPU.');
       }
 
       const cpuMatcher = root.AEPattern.compileMatcher(config);

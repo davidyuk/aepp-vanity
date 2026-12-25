@@ -199,6 +199,67 @@
    * Build a validation & probability analysis report for the user's configuration.
    * Returned object also powers the UI warnings, ETA display, and runtime matchers.
    */
+  function t(key, params) {
+    const i18n = root.AEI18n;
+    if (i18n && typeof i18n.t === 'function') return i18n.t(key, params);
+    const fallback = {
+      patEmptyParts: 'Укажите хотя бы одно условие: начало, середину или конец адреса.',
+      patAnyAddress: 'Любой адрес',
+      patFieldStart: 'Начало',
+      patFieldMid: 'Середина',
+      patFieldEnd: 'Конец',
+      patMixedL: '«{ch}» (в Base58 есть только заглавная L)',
+      patMixedI: '«{ch}» (в Base58 есть только строчная i)',
+      patMixedNote: 'Поле «{label}»: учтено ограничение Base58 — {list}.',
+      patInvalidB58: 'Символы, невозможные в Base58: {list}. В адресах æternity нет символов 0, O, I, l.',
+      patTooLong: 'Суммарная длина начала и конца превышает максимальную длину адреса (50 символов).',
+      patFirstCharTip: 'Адреса ak_ начинаются с «2» в ~49.4% случаев, а с «{ch}» — только в ~0.89% случаев (длина 49). Чтобы ускорить поиск в ~55×, попробуйте «2{prefix}» или режим «После ak_?».',
+      patRare2xTip: 'Комбинация «{p2}» встречается реже, чем «21»–«2w», так как 50-символьные адреса заканчиваются примерно на «2w».',
+      patSumStart: 'нач. «{v}»',
+      patSumMid: 'внутри «{v}»',
+      patSumEnd: 'кон. «{v}»',
+      patDictEmptyErr: 'Выберите хотя бы одну категорию словаря или добавьте свои слова.',
+      patDictEmptySum: 'Пустой словарь',
+      patDictNoValid: 'Ни одно слово из выбранного набора не подходит для Base58 с текущими настройками регистра.',
+      patDictPrefixTip: 'Совет: «ak_2слово» (режим «После ak_?») находится примерно в ~10–55× быстрее, потому что ~49% всех адресов начинаются с «2».',
+      patDictPosPrefix: 'сразу после ak_',
+      patDictPosPrefix1: 'после ak_?',
+      patDictPosSuffix: 'в конце адреса',
+      patDictPosContains: 'где угодно',
+      patDictSum: '{count} слов ({pos})',
+      patMaskEmpty: 'Введите маску, например: 2cat* или *777 или 2??win.',
+      patMaskEmptySum: 'Пустая маска',
+      patMaskInvalid: 'Невозможные символы Base58 в маске: {list}',
+      patMaskTooLong: 'Фиксированная часть маски длиннее максимального адреса (50 символов).',
+      patMaskCpu: 'Сложная маска выполняется на CPU (все ядра Web Workers) для максимальной точности.',
+      patMaskSum: 'маска «{mask}»',
+      patRegexEmpty: 'Введите регулярное выражение для части адреса после ak_.',
+      patRegexEmptySum: 'Пустое Regex',
+      patRegexSyntax: 'Ошибка синтаксиса RegExp: {msg}',
+      patRegexExact: 'Regex выполняется на CPU (Web Workers). Вероятность рассчитана точно.',
+      patRegexApprox: 'Regex выполняется на CPU (Web Workers). Оценка вероятности приблизительная (Монте-Карло).',
+      patUnknownMode: 'Неизвестный режим поиска',
+      durInstant: 'мгновенно',
+      durMs: '{v} мс',
+      durSec: '{v} сек',
+      durMin: '{v} мин',
+      durHour: '{v} ч',
+      durDay: '{v} дн',
+      durYear: '{v} лет',
+      durKYear: '{v} тыс. лет',
+      durMYear: '{v} млн лет',
+      durBYear: '{v} млрд лет',
+      durGtBYear: '>{v} млрд лет',
+      numK: '{v} тыс.',
+      numM: '{v} млн',
+      numB: '{v} млрд',
+      numT: '{v} трлн',
+    };
+    let s = fallback[key] || key;
+    if (params) s = s.replace(/\{(\w+)\}/g, (_, k) => (params[k] !== undefined ? String(params[k]) : ''));
+    return s;
+  }
+
   function analyzeConfig(config) {
     const mode = config.mode || 'parts';
     const caseSensitive = Boolean(config.caseSensitive);
@@ -217,7 +278,7 @@
       const suffix = (config.suffix || '').trim();
 
       if (!prefix && !contains && !suffix) {
-        warnings.push('Укажите хотя бы одно условие: начало, середину или конец адреса.');
+        warnings.push(t('patEmptyParts'));
         return {
           valid: false,
           mode,
@@ -227,7 +288,7 @@
           invalidChars,
           canUseGpu: false,
           gpuStrategy: 'none',
-          summary: 'Любой адрес',
+          summary: t('patAnyAddress'),
         };
       }
 
@@ -245,32 +306,30 @@
           for (let i = 0; i < str.length; i++) {
             const ch = str[i];
             if (ch === 'l' || ch === 'L') {
-              mixed.push('«' + ch + '» (в Base58 есть только заглавная L)');
+              mixed.push(t('patMixedL', { ch }));
             } else if (ch === 'i' || ch === 'I') {
-              mixed.push('«' + ch + '» (в Base58 есть только строчная i)');
+              mixed.push(t('patMixedI', { ch }));
             }
           }
           if (mixed.length > 0) {
             warnings.push(
-              'Поле «' + label + '»: учтено ограничение Base58 — ' + [...new Set(mixed)].join(', ') + '.'
+              t('patMixedNote', { label, list: [...new Set(mixed)].join(', ') })
             );
           }
         }
       };
 
-      checkPart(prefix, 'Начало');
-      checkPart(contains, 'Середина');
-      checkPart(suffix, 'Конец');
+      checkPart(prefix, t('patFieldStart'));
+      checkPart(contains, t('patFieldMid'));
+      checkPart(suffix, t('patFieldEnd'));
 
       if (invalidChars.length > 0) {
         const list = [...new Set(invalidChars.map((x) => x.char))].join(', ');
-        errors.push(
-          'Символы, невозможные в Base58: ' + list + '. В адресах æternity нет символов 0, O, I, l.'
-        );
+        errors.push(t('patInvalidB58', { list }));
       }
 
       if (prefix.length + suffix.length > 50) {
-        errors.push('Суммарная длина начала и конца превышает максимальную длину адреса (50 символов).');
+        errors.push(t('patTooLong'));
       }
 
       if (errors.length === 0) {
@@ -283,21 +342,12 @@
           canUseGpu = true;
           gpuStrategy = 'prefix_range';
           if (prefix[0] !== '2' && prefix[0] !== '1') {
-            prefixNote =
-              'Адреса ak_ начинаются с «2» в ~49.4% случаев, а с «' +
-              prefix[0] +
-              '» — только в ~0.89% случаев (длина 49). Чтобы ускорить поиск в ~55×, попробуйте «2' +
-              prefix +
-              '» или режим «После ak_?».';
+            prefixNote = t('patFirstCharTip', { ch: prefix[0], prefix });
             warnings.push(prefixNote);
           } else if (prefix.startsWith('2') && prefix.length >= 2) {
             const p2 = B58.exactPrefixProbability(prefix.slice(0, 2));
             if (p2 < 0.002) {
-              warnings.push(
-                'Комбинация «' +
-                  prefix.slice(0, 2) +
-                  '» встречается реже, чем «21»–«2w», так как 50-символьные адреса заканчиваются примерно на «2w».'
-              );
+              warnings.push(t('patRare2xTip', { p2: prefix.slice(0, 2) }));
             }
           }
         } else {
@@ -307,9 +357,9 @@
       }
 
       const partsDesc = [];
-      if (prefix) partsDesc.push('нач. «' + prefix + '»');
-      if (contains) partsDesc.push('внутри «' + contains + '»');
-      if (suffix) partsDesc.push('кон. «' + suffix + '»');
+      if (prefix) partsDesc.push(t('patSumStart', { v: prefix }));
+      if (contains) partsDesc.push(t('patSumMid', { v: contains }));
+      if (suffix) partsDesc.push(t('patSumEnd', { v: suffix }));
 
       return {
         valid: errors.length === 0 && probability > 0,
@@ -329,7 +379,7 @@
       const dictPosition = config.dictPosition || 'prefix1'; // 'prefix' | 'prefix1' | 'suffix' | 'contains'
 
       if (words.length === 0) {
-        errors.push('Выберите хотя бы одну категорию словаря или добавьте свои слова.');
+        errors.push(t('patDictEmptyErr'));
         return {
           valid: false,
           mode,
@@ -340,13 +390,13 @@
           canUseGpu: false,
           gpuStrategy: 'none',
           effectiveWords: [],
-          summary: 'Пустой словарь',
+          summary: t('patDictEmptySum'),
         };
       }
 
       effectiveWords = words.filter((w) => B58.canMatchInBase58(w, caseSensitive));
       if (effectiveWords.length === 0) {
-        errors.push('Ни одно слово из выбранного набора не подходит для Base58 с текущими настройками регистра.');
+        errors.push(t('patDictNoValid'));
       }
 
       if (errors.length === 0) {
@@ -367,9 +417,7 @@
           }
           probability = Math.min(1, sumP);
           if (dictPosition === 'prefix') {
-            warnings.push(
-              'Совет: «ak_2слово» (режим «После ak_?») находится примерно в ~10–55× быстрее, потому что ~49% всех адресов начинаются с «2».'
-            );
+            warnings.push(t('patDictPrefixTip'));
             canUseGpu = true;
             gpuStrategy = 'prefix_range';
           } else {
@@ -405,10 +453,10 @@
       }
 
       const posLabel = {
-        prefix: 'сразу после ak_',
-        prefix1: 'после ak_?',
-        suffix: 'в конце адреса',
-        contains: 'где угодно',
+        prefix: t('patDictPosPrefix'),
+        prefix1: t('patDictPosPrefix1'),
+        suffix: t('patDictPosSuffix'),
+        contains: t('patDictPosContains'),
       }[dictPosition];
 
       return {
@@ -421,14 +469,14 @@
         canUseGpu,
         gpuStrategy,
         effectiveWords,
-        summary: effectiveWords.length + ' слов (' + posLabel + ')',
+        summary: t('patDictSum', { count: effectiveWords.length, pos: posLabel }),
       };
     }
 
     if (mode === 'mask') {
       const mask = (config.mask || '').trim();
       if (!mask) {
-        warnings.push('Введите маску, например: 2cat* или *777 или 2??win.');
+        warnings.push(t('patMaskEmpty'));
         return {
           valid: false,
           mode,
@@ -438,24 +486,24 @@
           invalidChars,
           canUseGpu: false,
           gpuStrategy: 'none',
-          summary: 'Пустая маска',
+          summary: t('patMaskEmptySum'),
         };
       }
       for (let i = 0; i < mask.length; i++) {
         const ch = mask[i];
         if (ch === '*' || ch === '?' || ch === '#' || ch === '@') continue;
         if (B58.getValidCharCases(ch, caseSensitive).length === 0) {
-          invalidChars.push({ char: ch, field: 'Маска' });
+          invalidChars.push({ char: ch, field: 'Mask' });
         }
       }
       if (invalidChars.length > 0) {
         errors.push(
-          'Невозможные символы Base58 в маске: ' + [...new Set(invalidChars.map((x) => x.char))].join(', ')
+          t('patMaskInvalid', { list: [...new Set(invalidChars.map((x) => x.char))].join(', ') })
         );
       }
       const fixedLen = mask.replace(/\*/g, '').length;
       if (fixedLen > 50) {
-        errors.push('Фиксированная часть маски длиннее максимального адреса (50 символов).');
+        errors.push(t('patMaskTooLong'));
       }
       if (errors.length === 0) {
         probability = computeMaskProbability(mask, caseSensitive);
@@ -467,7 +515,7 @@
         } else {
           canUseGpu = false;
           gpuStrategy = 'none';
-          warnings.push('Сложная маска выполняется на CPU (все ядра Web Workers) для максимальной точности.');
+          warnings.push(t('patMaskCpu'));
         }
       }
       return {
@@ -479,14 +527,14 @@
         invalidChars,
         canUseGpu,
         gpuStrategy,
-        summary: 'маска «' + mask + '»',
+        summary: t('patMaskSum', { mask }),
       };
     }
 
     if (mode === 'regex') {
       const expr = (config.regex || '').trim();
       if (!expr) {
-        warnings.push('Введите регулярное выражение для части адреса после ak_.');
+        warnings.push(t('patRegexEmpty'));
         return {
           valid: false,
           mode,
@@ -496,24 +544,20 @@
           invalidChars,
           canUseGpu: false,
           gpuStrategy: 'none',
-          summary: 'Пустое Regex',
+          summary: t('patRegexEmptySum'),
         };
       }
       try {
         new RegExp(expr, caseSensitive ? '' : 'i');
       } catch (err) {
-        errors.push('Ошибка синтаксиса RegExp: ' + err.message);
+        errors.push(t('patRegexSyntax', { msg: err.message }));
       }
       let isApprox = true;
       if (errors.length === 0) {
         const est = estimateRegexProbability(expr, caseSensitive);
         probability = est.prob;
         isApprox = !est.exact;
-        warnings.push(
-          est.exact
-            ? 'Regex выполняется на CPU (Web Workers). Вероятность рассчитана точно.'
-            : 'Regex выполняется на CPU (Web Workers). Оценка вероятности приблизительная (Монте-Карло).'
-        );
+        warnings.push(est.exact ? t('patRegexExact') : t('patRegexApprox'));
       }
       return {
         valid: errors.length === 0 && probability > 0,
@@ -533,7 +577,7 @@
       valid: false,
       mode,
       probability: 0,
-      errors: ['Неизвестный режим поиска'],
+      errors: [t('patUnknownMode')],
       warnings,
       invalidChars,
       canUseGpu: false,
@@ -1035,30 +1079,30 @@
    */
   function formatDuration(seconds) {
     if (!Number.isFinite(seconds) || seconds < 0) return '∞';
-    if (seconds < 0.05) return 'мгновенно';
-    if (seconds < 1) return (seconds * 1000).toFixed(0) + ' мс';
-    if (seconds < 60) return seconds.toFixed(seconds < 10 ? 1 : 0) + ' сек';
+    if (seconds < 0.05) return t('durInstant');
+    if (seconds < 1) return t('durMs', { v: (seconds * 1000).toFixed(0) });
+    if (seconds < 60) return t('durSec', { v: seconds.toFixed(seconds < 10 ? 1 : 0) });
     const mins = seconds / 60;
-    if (mins < 60) return mins.toFixed(mins < 10 ? 1 : 0) + ' мин';
+    if (mins < 60) return t('durMin', { v: mins.toFixed(mins < 10 ? 1 : 0) });
     const hours = mins / 60;
-    if (hours < 24) return hours.toFixed(hours < 10 ? 1 : 0) + ' ч';
+    if (hours < 24) return t('durHour', { v: hours.toFixed(hours < 10 ? 1 : 0) });
     const days = hours / 24;
-    if (days < 365) return days.toFixed(days < 10 ? 1 : 0) + ' дн';
+    if (days < 365) return t('durDay', { v: days.toFixed(days < 10 ? 1 : 0) });
     const years = days / 365.25;
-    if (years < 1000) return years.toFixed(years < 10 ? 1 : 0) + ' лет';
-    if (years < 1e6) return (years / 1e3).toFixed(1) + ' тыс. лет';
-    if (years < 1e9) return (years / 1e6).toFixed(1) + ' млн лет';
-    if (years < 1e12) return (years / 1e9).toFixed(1) + ' млрд лет';
-    return '>' + Math.round(years / 1e9).toExponential(1) + ' млрд лет';
+    if (years < 1000) return t('durYear', { v: years.toFixed(years < 10 ? 1 : 0) });
+    if (years < 1e6) return t('durKYear', { v: (years / 1e3).toFixed(1) });
+    if (years < 1e9) return t('durMYear', { v: (years / 1e6).toFixed(1) });
+    if (years < 1e12) return t('durBYear', { v: (years / 1e9).toFixed(1) });
+    return t('durGtBYear', { v: Math.round(years / 1e9).toExponential(1) });
   }
 
   function formatNumber(n) {
     if (!Number.isFinite(n)) return '∞';
     if (n < 1000) return Math.round(n).toString();
-    if (n < 1e6) return (n / 1e3).toFixed(n < 1e4 ? 1 : 0) + ' тыс.';
-    if (n < 1e9) return (n / 1e6).toFixed(n < 1e7 ? 2 : 1) + ' млн';
-    if (n < 1e12) return (n / 1e9).toFixed(n < 1e10 ? 2 : 1) + ' млрд';
-    if (n < 1e15) return (n / 1e12).toFixed(1) + ' трлн';
+    if (n < 1e6) return t('numK', { v: (n / 1e3).toFixed(n < 1e4 ? 1 : 0) });
+    if (n < 1e9) return t('numM', { v: (n / 1e6).toFixed(n < 1e7 ? 2 : 1) });
+    if (n < 1e12) return t('numB', { v: (n / 1e9).toFixed(n < 1e10 ? 2 : 1) });
+    if (n < 1e15) return t('numT', { v: (n / 1e12).toFixed(1) });
     return n.toExponential(2);
   }
 
