@@ -88,6 +88,8 @@
 
       // Shared options
       caseSensitive: 'Учитывать регистр',
+      wakeLockActive: 'Wake Lock активен — экран не погаснет от бездействия',
+      wakeLockInactive: 'Wake Lock приостановлен (вкладка скрыта или заблокирована)',
       resultLabel: 'Результат:',
       outSingle: 'Один',
       outList: 'Список',
@@ -306,6 +308,8 @@
 
       // Shared options
       caseSensitive: 'Case-sensitive',
+      wakeLockActive: 'Wake Lock active — screen stays awake while idle',
+      wakeLockInactive: 'Wake Lock paused (tab hidden or locked)',
       resultLabel: 'Output:',
       outSingle: 'Single',
       outList: 'List',

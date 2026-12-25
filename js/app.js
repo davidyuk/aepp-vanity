@@ -49,6 +49,8 @@
   };
 
   let workers = [];
+  let wakeLockSentinel = null;
+  const wakeLockSupported = typeof navigator !== 'undefined' && 'wakeLock' in navigator;
   const gpuEngine = new GpuEngine();
 
   // ==================== DOM Helpers ====================
@@ -86,6 +88,8 @@
     regexFlagSuffix: $('regexFlagSuffix'),
 
     chkCaseSensitive: $('chkCaseSensitive'),
+    wakeLockStatus: $('wakeLockStatus'),
+    wakeLockStatusText: $('wakeLockStatusText'),
     outputModeGroup: $('outputModeGroup'),
     targetCountWrap: $('targetCountWrap'),
     inputTargetCount: $('inputTargetCount'),
@@ -180,12 +184,65 @@
     }
   }
 
+  function updateWakeLockUi() {
+    if (!wakeLockSupported || !state.running) {
+      els.wakeLockStatus.hidden = true;
+      return;
+    }
+    els.wakeLockStatus.hidden = false;
+    const active = Boolean(wakeLockSentinel && !wakeLockSentinel.released);
+    els.wakeLockStatus.classList.toggle('inactive', !active);
+    els.wakeLockStatusText.textContent = active ? t('wakeLockActive') : t('wakeLockInactive');
+  }
+
+  async function requestWakeLock() {
+    if (!wakeLockSupported || !state.running) return;
+    if (document.visibilityState !== 'visible') {
+      updateWakeLockUi();
+      return;
+    }
+    if (wakeLockSentinel && !wakeLockSentinel.released) {
+      updateWakeLockUi();
+      return;
+    }
+    try {
+      const sentinel = await navigator.wakeLock.request('screen');
+      wakeLockSentinel = sentinel;
+      sentinel.addEventListener('release', () => {
+        if (wakeLockSentinel === sentinel) wakeLockSentinel = null;
+        updateWakeLockUi();
+      });
+      // Handle case where generation finished while await was pending
+      if (!state.running) {
+        await releaseWakeLock();
+        return;
+      }
+    } catch (_) {
+      wakeLockSentinel = null;
+    }
+    updateWakeLockUi();
+  }
+
+  async function releaseWakeLock() {
+    const sentinel = wakeLockSentinel;
+    wakeLockSentinel = null;
+    if (sentinel && !sentinel.released) {
+      try {
+        await sentinel.release();
+      } catch (_) {
+        // ignore
+      }
+    }
+    updateWakeLockUi();
+  }
+
   function applyLanguage(lang) {
     I18N.setLang(lang);
     updateLangButtons();
     renderDictionaryCategories();
     updateDictionaryPreview();
     refreshGpuStatusBadge();
+    updateWakeLockUi();
     els.btnStartStop.textContent = state.running ? t('btnStop') : t('btnStart');
     updateAnalysis();
     updateResultsToolbar();
@@ -516,6 +573,7 @@
     // Start live UI timer
     clearInterval(state.runStats.timerId);
     state.runStats.timerId = setInterval(updateRunUi, 150);
+    requestWakeLock();
 
     const effEngine = chooseEffectiveEngine(analysis);
     state.activeEngine = effEngine;
@@ -581,6 +639,7 @@
     clearInterval(state.runStats.timerId);
     gpuEngine.stop();
     stopCpuWorkers();
+    releaseWakeLock();
     updateRunUi();
 
     // Refine benchmark estimate from sustained real run speed (>= 1.5s)
@@ -914,6 +973,14 @@
       updateAnalysis();
     });
 
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible' && state.running) {
+        requestWakeLock();
+      } else {
+        updateWakeLockUi();
+      }
+    });
+
     els.outputModeGroup.querySelectorAll('.seg-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
         state.outputMode = btn.dataset.out;
@@ -982,6 +1049,7 @@
   updateDictionaryPreview();
   bindEvents();
   refreshGpuStatusBadge();
+  updateWakeLockUi();
   els.btnStartStop.textContent = t('btnStart');
   updateAnalysis();
   updateResultsToolbar();
