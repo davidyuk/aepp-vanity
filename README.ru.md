@@ -1,4 +1,4 @@
-# AE Fancy Address Generator
+# aepp-vanity
 
 **English:** [README.md](README.md) · **Русский:** README.ru.md
 

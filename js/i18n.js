@@ -12,7 +12,7 @@
   const MESSAGES = {
     ru: {
       // Meta / Header
-      pageTitle: 'AE Fancy Address Generator — Красивые адреса æternity (WebGPU / CPU)',
+      pageTitle: 'æpp Vanity — Красивые адреса æternity (WebGPU / CPU)',
       pageDesc: '100% локальный генератор красивых криптовалютных адресов æternity (ak_ / sk_) с ускорением через WebGPU, оценкой времени, масками и словарём английских слов.',
       subtitleHtml: 'Генерация красивых адресов <code>ak_</code> и ключей <code>sk_</code> æternity — локально в браузере',
       badgeLocal: '100% локально',
@@ -239,9 +239,9 @@
 
     en: {
       // Meta / Header
-      pageTitle: 'AE Fancy Address Generator — æternity Vanity Addresses (WebGPU / CPU)',
+      pageTitle: 'æpp Vanity — Vanity Address Generator (WebGPU / CPU)',
       pageDesc: '100% client-side æternity vanity address generator (ak_ / sk_) with WebGPU acceleration, ETA estimation, masks, and an English word dictionary.',
-      subtitleHtml: 'Generate fancy æternity <code>ak_</code> addresses &amp; <code>sk_</code> keys — locally in your browser',
+      subtitleHtml: 'Generate vanity æternity <code>ak_</code> addresses &amp; <code>sk_</code> keys — locally in your browser',
       badgeLocal: '100% local',
       badgeLocalTitle: 'Zero server requests — all keys are generated exclusively on your device',
       gpuChecking: 'Checking WebGPU…',

@@ -1205,7 +1205,7 @@
       const txt = state.results
         .map((r) => r.address + '  ' + r.secretKey + (r.matched ? '  # ' + r.matched : ''))
         .join('\n');
-      downloadFile('aeternity-vanity-keys.txt', txt + '\n', 'text/plain;charset=utf-8');
+      downloadFile('aepp-vanity-keys.txt', txt + '\n', 'text/plain;charset=utf-8');
     });
     els.btnExportCsv.addEventListener('click', () => {
       const rows = ['address,secret_key,matched,found_at'];
@@ -1214,7 +1214,7 @@
           '"' + r.address + '","' + r.secretKey + '","' + (r.matched || '').replace(/"/g, '""') + '","' + r.foundAt + '"'
         );
       }
-      downloadFile('aeternity-vanity-keys.csv', rows.join('\n') + '\n', 'text/csv;charset=utf-8');
+      downloadFile('aepp-vanity-keys.csv', rows.join('\n') + '\n', 'text/csv;charset=utf-8');
     });
     els.btnExportJson.addEventListener('click', () => {
       const data = state.results.map((r) => ({
@@ -1223,7 +1223,7 @@
         matched: r.matched,
         foundAt: r.foundAt,
       }));
-      downloadFile('aeternity-vanity-keys.json', JSON.stringify(data, null, 2) + '\n', 'application/json;charset=utf-8');
+      downloadFile('aepp-vanity-keys.json', JSON.stringify(data, null, 2) + '\n', 'application/json;charset=utf-8');
     });
     els.btnClearResults.addEventListener('click', () => {
       if (state.results.length === 0) return;
