@@ -1,19 +1,22 @@
 /**
- * WebGPU Compute Shader Engine for æternity vanity address generation.
+ * Supercharged WebGPU Compute Shader Engine for æternity vanity address generation.
  *
- * Implements directly in WGSL (no external deps, zero build step):
- *  - Exact 64-bit SHA-512 (emulated via vec2<u32> hi/lo) specialized for 32-byte Ed25519 seeds
- *  - RFC 8032 scalar clamping
- *  - GF(2^255 - 19) arithmetic using 10 unsigned limbs (radix 2^25.5) with exact 32x32->64 mul_wide
- *  - 4-bit fixed-base windowed scalar multiplication using precomputed affine Niels table (115.2 KB)
- *  - Montgomery batch inversion (batch = 8 keys per thread => 1 inverse per 8 keys!)
- *  - Two on-GPU filter modes:
- *      0) prefix_range: ultra-fast 256-bit pubkey interval check (ZERO SHA-256 / ZERO Base58 on GPU!)
- *      1) full_b58: on-GPU double SHA-256 + Base58 encoder + prefix/prefix1/suffix/contains matcher
- *
- * Security & correctness:
- *  - Every GPU thread derives its 32-byte seed from a fresh CSPRNG base seed + threadId + batchCounter.
- *  - Every single candidate returned by the GPU is 100% re-derived and verified on CPU before display!
+ * Optimizations implemented directly in WGSL (zero external deps, zero build step):
+ *  - Scalar-struct `Fe { v0..v9: u32 }` 10-limb GF(2^255 - 19) representation (SROA'd into
+ *    hardware SSA registers with zero thread-local stack array spills!)
+ *  - Completely unrolled branchless `fe_mul` (100 muls) and symmetric `fe_sq` (55 muls vs 100!)
+ *  - 8-bit fixed-base windowed affine Niels table (32 windows x 255 points = 979.2 KB):
+ *    cuts `a * B` from 64 point additions down to 32!
+ *  - Unrolled 4-key Montgomery batch inversion per thread (1 modular inverse per 4 keys,
+ *    zero dynamic array indexing!)
+ *  - O(log N) binary search over 256-bit pubkey intervals in `prefix_range` mode
+ *  - 18-step overflow-free `mod 3364 (58^2)` suffix bitmask pre-filter (skips Base58 encoding
+ *    on 95%–99.97% of non-matching keys!)
+ *  - 4x faster radix-3364 (`58^2` on `u16`) on-GPU Base58 encoder
+ *  - O(1) 2-character Base58 bucket index + 3,364-bit pair bitmap for instant 1,100+ word
+ *    dictionary matching on GPU (eliminates 1,100-iteration linear pattern scan!)
+ *  - Double-buffered (`ping-pong`) asynchronous GPU dispatch pipeline so the GPU never stalls
+ *    waiting for CPU `mapAsync` readback!
  */
 (function (root) {
   'use strict';
@@ -92,27 +95,44 @@ const B58_CODES = array<u32, 58>(
   97u, 98u, 99u, 100u, 101u, 102u, 103u, 104u, 105u, 106u, 107u, 109u, 110u, 111u, 112u, 113u, 114u, 115u, 116u, 117u, 118u, 119u, 120u, 121u, 122u
 );
 
-// Wait: double-check 'o' (111) is NOT in Base58! Let's fix B58_CODES cleanly:
-// 1..9: 49..57 (9)
-// A..H: 65..72 (8), J..N: 74..78 (5), P..Z: 80..90 (11) -> 24
-// a..k: 97..107 (11), m..z: 109..122 (14) -> 25. Total 9+24+25 = 58!
-// WHOA good catch! 111 ('o') IS lowercase 'o' — wait: lowercase 'o' IS in Base58!
-// Base58 alphabet = 123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz
-// Excluded: 0 (48), I (73), O (79), l (108). Included: o (111), i (105), L (76)!
-// So 49..57, 65..72, 74..78, 80..90, 97..107, 109..122 IS 100% EXACT!
+// Map ASCII [0..127] -> exact Base58 index [0..57] (case-sensitive)
+const FOLD_CS1 = array<u32, 128>(
+  255u,255u,255u,255u,255u,255u,255u,255u,255u,255u,255u,255u,255u,255u,255u,255u,
+  255u,255u,255u,255u,255u,255u,255u,255u,255u,255u,255u,255u,255u,255u,255u,255u,
+  255u,255u,255u,255u,255u,255u,255u,255u,255u,255u,255u,255u,255u,255u,255u,255u,
+  255u,  0u,  1u,  2u,  3u,  4u,  5u,  6u,  7u,  8u,255u,255u,255u,255u,255u,255u,
+  255u,  9u, 10u, 11u, 12u, 13u, 14u, 15u, 16u,255u, 17u, 18u, 19u, 20u, 21u,255u,
+   22u, 23u, 24u, 25u, 26u, 27u, 28u, 29u, 30u, 31u, 32u,255u,255u,255u,255u,255u,
+  255u, 33u, 34u, 35u, 36u, 37u, 38u, 39u, 40u, 41u, 42u, 43u,255u, 44u, 45u, 46u,
+   47u, 48u, 49u, 50u, 51u, 52u, 53u, 54u, 55u, 56u, 57u,255u,255u,255u,255u,255u
+);
 
-// ==================== 64-bit unsigned helpers (x = hi, y = lo) ====================
+// Map ASCII [0..127] -> case-folded Base58 index [0..57] (matches AEBase58.FOLD_CS0 100%!)
+const FOLD_CS0 = array<u32, 128>(
+  255u,255u,255u,255u,255u,255u,255u,255u,255u,255u,255u,255u,255u,255u,255u,255u,
+  255u,255u,255u,255u,255u,255u,255u,255u,255u,255u,255u,255u,255u,255u,255u,255u,
+  255u,255u,255u,255u,255u,255u,255u,255u,255u,255u,255u,255u,255u,255u,255u,255u,
+  255u,  0u,  1u,  2u,  3u,  4u,  5u,  6u,  7u,  8u,255u,255u,255u,255u,255u,255u,
+  255u, 33u, 34u, 35u, 36u, 37u, 38u, 39u, 40u, 41u, 42u, 43u, 19u, 44u, 45u, 46u,
+   47u, 48u, 49u, 50u, 51u, 52u, 53u, 54u, 55u, 56u, 57u,255u,255u,255u,255u,255u,
+  255u, 33u, 34u, 35u, 36u, 37u, 38u, 39u, 40u, 41u, 42u, 43u, 19u, 44u, 45u, 46u,
+   47u, 48u, 49u, 50u, 51u, 52u, 53u, 54u, 55u, 56u, 57u,255u,255u,255u,255u,255u
+);
+
+// ==================== 64-bit unsigned helpers ====================
 fn u64_add(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
   let lo = a.y + b.y;
   let c = select(0u, 1u, lo < b.y);
-  let hi = a.x + b.x + c;
-  return vec2<u32>(hi, lo);
+  return vec2<u32>(a.x + b.x + c, lo);
+}
+
+fn bswap32(x: u32) -> u32 {
+  return ((x & 0xffu) << 24u) | ((x & 0xff00u) << 8u) | ((x >> 8u) & 0xff00u) | (x >> 24u);
 }
 
 fn sha512_seed_to_scalar(seed_be: array<u32, 8>) -> array<u32, 8> {
   var w_h: array<u32, 80>;
   var w_l: array<u32, 80>;
-  // Seed is 32 bytes = 4 x 64-bit words (big-endian)
   w_h[0] = seed_be[0]; w_l[0] = seed_be[1];
   w_h[1] = seed_be[2]; w_l[1] = seed_be[3];
   w_h[2] = seed_be[4]; w_l[2] = seed_be[5];
@@ -174,29 +194,22 @@ fn sha512_seed_to_scalar(seed_be: array<u32, 8>) -> array<u32, 8> {
   let h2 = u64_add(vec2<u32>(0x3c6ef372u, 0xfe94f82bu), c);
   let h3 = u64_add(vec2<u32>(0xa54ff53au, 0x5f1d36f1u), d);
 
-  // Convert big-endian words to little-endian byte words & clamp RFC 8032!
-  var sc: array<u32, 8>;
-  sc[0] = bswap32(h0.x) & 0xfffffff8u; // scalar[0] &= 248
-  sc[1] = bswap32(h0.y);
-  sc[2] = bswap32(h1.x);
-  sc[3] = bswap32(h1.y);
-  sc[4] = bswap32(h2.x);
-  sc[5] = bswap32(h2.y);
-  sc[6] = bswap32(h3.x);
-  sc[7] = (bswap32(h3.y) & 0x7fffffffu) | 0x40000000u; // scalar[31] = (scalar[31] & 127) | 64
-  return sc;
-}
-
-fn bswap32(x: u32) -> u32 {
-  return ((x & 0xffu) << 24u) | ((x & 0xff00u) << 8u) | ((x >> 8u) & 0xff00u) | (x >> 24u);
+  return array<u32, 8>(
+    bswap32(h0.x) & 0xfffffff8u,
+    bswap32(h0.y),
+    bswap32(h1.x),
+    bswap32(h1.y),
+    bswap32(h2.x),
+    bswap32(h2.y),
+    bswap32(h3.x),
+    (bswap32(h3.y) & 0x7fffffffu) | 0x40000000u
+  );
 }
 
 // ==================== SHA-256 (for full_b58 mode) ====================
 fn sha256_block(H_in: array<u32, 8>, block: array<u32, 16>) -> array<u32, 8> {
   var w: array<u32, 64>;
-  for (var i = 0u; i < 16u; i++) {
-    w[i] = block[i];
-  }
+  for (var i = 0u; i < 16u; i++) { w[i] = block[i]; }
   for (var i = 16u; i < 64u; i++) {
     let x = w[i - 15u];
     let y = w[i - 2u];
@@ -227,24 +240,29 @@ fn double_sha256_32_word0(pub_be: array<u32, 8>) -> u32 {
     0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
     0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
   );
-  var b1: array<u32, 16>;
-  for (var i = 0u; i < 8u; i++) { b1[i] = pub_be[i]; }
-  b1[8] = 0x80000000u;
-  for (var i = 9u; i < 15u; i++) { b1[i] = 0u; }
-  b1[15] = 256u;
+  let b1 = array<u32, 16>(
+    pub_be[0], pub_be[1], pub_be[2], pub_be[3], pub_be[4], pub_be[5], pub_be[6], pub_be[7],
+    0x80000000u, 0u, 0u, 0u, 0u, 0u, 0u, 256u
+  );
   let h1 = sha256_block(iv, b1);
-
-  var b2: array<u32, 16>;
-  for (var i = 0u; i < 8u; i++) { b2[i] = h1[i]; }
-  b2[8] = 0x80000000u;
-  for (var i = 9u; i < 15u; i++) { b2[i] = 0u; }
-  b2[15] = 256u;
+  let b2 = array<u32, 16>(
+    h1[0], h1[1], h1[2], h1[3], h1[4], h1[5], h1[6], h1[7],
+    0x80000000u, 0u, 0u, 0u, 0u, 0u, 0u, 256u
+  );
   let h2 = sha256_block(iv, b2);
   return h2[0];
 }
 
-// ==================== GF(2^255 - 19) 10-limb unsigned arithmetic ====================
-// Limb bit widths: [26, 25, 26, 25, 26, 25, 26, 25, 26, 25]
+// ==================== Scalar-Register GF(2^255 - 19) Arithmetic ====================
+// Plain scalar struct -> SROA'd directly into 10 GPU registers with zero local array spills!
+struct Fe {
+  v0: u32, v1: u32, v2: u32, v3: u32, v4: u32,
+  v5: u32, v6: u32, v7: u32, v8: u32, v9: u32,
+};
+
+fn fe_zero() -> Fe { return Fe(0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u); }
+fn fe_one() -> Fe  { return Fe(1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u); }
+
 fn mul_wide(a: u32, b: u32) -> vec2<u32> {
   let a0 = a & 0xffffu;
   let a1 = a >> 16u;
@@ -255,218 +273,322 @@ fn mul_wide(a: u32, b: u32) -> vec2<u32> {
   let p2 = a1 * b0;
   let p3 = a1 * b1;
   let mid = (p0 >> 16u) + (p1 & 0xffffu) + (p2 & 0xffffu);
-  let lo = (p0 & 0xffffu) | (mid << 16u);
-  let hi = p3 + (p1 >> 16u) + (p2 >> 16u) + (mid >> 16u);
-  return vec2<u32>(lo, hi); // x=lo, y=hi
+  return vec2<u32>((p0 & 0xffffu) | (mid << 16u), p3 + (p1 >> 16u) + (p2 >> 16u) + (mid >> 16u));
 }
 
-fn u64_add_lh(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
+fn add64(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
   let lo = a.x + b.x;
-  let c = select(0u, 1u, lo < b.x);
-  let hi = a.y + b.y + c;
-  return vec2<u32>(lo, hi);
+  return vec2<u32>(lo, a.y + b.y + select(0u, 1u, lo < b.x));
 }
 
-fn fe_carry10(a_in: array<u32, 10>) -> array<u32, 10> {
-  var a = a_in;
+fn fe_carry(a: Fe) -> Fe {
+  var v0 = a.v0; var v1 = a.v1; var v2 = a.v2; var v3 = a.v3; var v4 = a.v4;
+  var v5 = a.v5; var v6 = a.v6; var v7 = a.v7; var v8 = a.v8; var v9 = a.v9;
   var c: u32;
-  c = a[0] >> 26u; a[0] &= 0x3ffffffu; a[1] += c;
-  c = a[1] >> 25u; a[1] &= 0x1ffffffu; a[2] += c;
-  c = a[2] >> 26u; a[2] &= 0x3ffffffu; a[3] += c;
-  c = a[3] >> 25u; a[3] &= 0x1ffffffu; a[4] += c;
-  c = a[4] >> 26u; a[4] &= 0x3ffffffu; a[5] += c;
-  c = a[5] >> 25u; a[5] &= 0x1ffffffu; a[6] += c;
-  c = a[6] >> 26u; a[6] &= 0x3ffffffu; a[7] += c;
-  c = a[7] >> 25u; a[7] &= 0x1ffffffu; a[8] += c;
-  c = a[8] >> 26u; a[8] &= 0x3ffffffu; a[9] += c;
-  c = a[9] >> 25u; a[9] &= 0x1ffffffu; a[0] += c * 19u;
-  c = a[0] >> 26u; a[0] &= 0x3ffffffu; a[1] += c;
-  return a;
+  c = v0 >> 26u; v0 &= 0x3ffffffu; v1 += c;
+  c = v1 >> 25u; v1 &= 0x1ffffffu; v2 += c;
+  c = v2 >> 26u; v2 &= 0x3ffffffu; v3 += c;
+  c = v3 >> 25u; v3 &= 0x1ffffffu; v4 += c;
+  c = v4 >> 26u; v4 &= 0x3ffffffu; v5 += c;
+  c = v5 >> 25u; v5 &= 0x1ffffffu; v6 += c;
+  c = v6 >> 26u; v6 &= 0x3ffffffu; v7 += c;
+  c = v7 >> 25u; v7 &= 0x1ffffffu; v8 += c;
+  c = v8 >> 26u; v8 &= 0x3ffffffu; v9 += c;
+  c = v9 >> 25u; v9 &= 0x1ffffffu; v0 += c * 19u;
+  c = v0 >> 26u; v0 &= 0x3ffffffu; v1 += c;
+  return Fe(v0, v1, v2, v3, v4, v5, v6, v7, v8, v9);
 }
 
-fn fe_add(a: array<u32, 10>, b: array<u32, 10>) -> array<u32, 10> {
-  var r: array<u32, 10>;
-  r[0] = a[0] + b[0]; r[1] = a[1] + b[1]; r[2] = a[2] + b[2]; r[3] = a[3] + b[3]; r[4] = a[4] + b[4];
-  r[5] = a[5] + b[5]; r[6] = a[6] + b[6]; r[7] = a[7] + b[7]; r[8] = a[8] + b[8]; r[9] = a[9] + b[9];
-  return fe_carry10(r);
+fn fe_add(a: Fe, b: Fe) -> Fe {
+  return fe_carry(Fe(
+    a.v0 + b.v0, a.v1 + b.v1, a.v2 + b.v2, a.v3 + b.v3, a.v4 + b.v4,
+    a.v5 + b.v5, a.v6 + b.v6, a.v7 + b.v7, a.v8 + b.v8, a.v9 + b.v9
+  ));
 }
 
-fn fe_sub(a: array<u32, 10>, b: array<u32, 10>) -> array<u32, 10> {
-  // Adds 2*p so limbs never underflow u32 (inputs must be carried < 2^bits[i])
-  var r: array<u32, 10>;
-  r[0] = a[0] + 0x7ffffdau - b[0];
-  r[1] = a[1] + 0x3fffffeu - b[1];
-  r[2] = a[2] + 0x7fffffeu - b[2];
-  r[3] = a[3] + 0x3fffffeu - b[3];
-  r[4] = a[4] + 0x7fffffeu - b[4];
-  r[5] = a[5] + 0x3fffffeu - b[5];
-  r[6] = a[6] + 0x7fffffeu - b[6];
-  r[7] = a[7] + 0x3fffffeu - b[7];
-  r[8] = a[8] + 0x7fffffeu - b[8];
-  r[9] = a[9] + 0x3fffffeu - b[9];
-  return fe_carry10(r);
+fn fe_sub(a: Fe, b: Fe) -> Fe {
+  return fe_carry(Fe(
+    a.v0 + 0x7ffffdau - b.v0, a.v1 + 0x3fffffeu - b.v1,
+    a.v2 + 0x7fffffeu - b.v2, a.v3 + 0x3fffffeu - b.v3,
+    a.v4 + 0x7fffffeu - b.v4, a.v5 + 0x3fffffeu - b.v5,
+    a.v6 + 0x7fffffeu - b.v6, a.v7 + 0x3fffffeu - b.v7,
+    a.v8 + 0x7fffffeu - b.v8, a.v9 + 0x3fffffeu - b.v9
+  ));
 }
 
-fn fe_mul(a: array<u32, 10>, b: array<u32, 10>) -> array<u32, 10> {
-  // Pre-fold factors for i+j >= 10 (mod 2^255-19)
-  // Accumulate 10 exact 64-bit (lo, hi) sums.
-  var t: array<vec2<u32>, 10>;
-  for (var k = 0u; k < 10u; k++) {
-    t[k] = vec2<u32>(0u, 0u);
-  }
+fn fe_reduce_acc(
+  t0_in: vec2<u32>, t1_in: vec2<u32>, t2_in: vec2<u32>, t3_in: vec2<u32>, t4_in: vec2<u32>,
+  t5_in: vec2<u32>, t6_in: vec2<u32>, t7_in: vec2<u32>, t8_in: vec2<u32>, t9_in: vec2<u32>
+) -> Fe {
+  var cur = t0_in;
+  var o0 = cur.x & 0x3ffffffu;
+  var carry = vec2<u32>((cur.x >> 26u) | (cur.y << 6u), cur.y >> 26u);
 
-  for (var i = 0u; i < 10u; i++) {
-    let ai = a[i];
-    let i_odd = (i & 1u) == 1u;
-    for (var j = 0u; j < 10u; j++) {
-      let s_sum = i + j;
-      let j_odd = (j & 1u) == 1u;
-      let two = select(1u, 2u, i_odd && j_odd);
-      var k = s_sum;
-      var fac = two;
-      if (s_sum >= 10u) {
-        k = s_sum - 10u;
-        fac = two * 19u;
-      }
-      let p = mul_wide(ai, b[j] * fac);
-      t[k] = u64_add_lh(t[k], p);
-    }
-  }
+  cur = add64(t1_in, carry);
+  var o1 = cur.x & 0x1ffffffu;
+  carry = vec2<u32>((cur.x >> 25u) | (cur.y << 7u), cur.y >> 25u);
 
-  // Carry-propagate through 10 accumulators
-  var out: array<u32, 10>;
-  var carry = vec2<u32>(0u, 0u);
-  for (var i = 0u; i < 10u; i++) {
-    let cur = u64_add_lh(t[i], carry);
-    if ((i & 1u) == 0u) {
-      out[i] = cur.x & 0x3ffffffu;
-      carry = vec2<u32>((cur.x >> 26u) | (cur.y << 6u), cur.y >> 26u);
-    } else {
-      out[i] = cur.x & 0x1ffffffu;
-      carry = vec2<u32>((cur.x >> 25u) | (cur.y << 7u), cur.y >> 25u);
-    }
-  }
-  // Fold final carry * 19 into limb 0 (carry <= ~2^34, so carry * 19 fits in 64-bit)
-  let c0 = u64_add_lh(mul_wide(carry.x, 19u), vec2<u32>(0u, carry.y * 19u));
-  let cur0 = u64_add_lh(vec2<u32>(out[0], 0u), c0);
-  out[0] = cur0.x & 0x3ffffffu;
-  let c1 = (cur0.x >> 26u) | (cur0.y << 6u);
-  out[1] += c1;
-  return fe_carry10(out);
+  cur = add64(t2_in, carry);
+  let o2 = cur.x & 0x3ffffffu;
+  carry = vec2<u32>((cur.x >> 26u) | (cur.y << 6u), cur.y >> 26u);
+
+  cur = add64(t3_in, carry);
+  let o3 = cur.x & 0x1ffffffu;
+  carry = vec2<u32>((cur.x >> 25u) | (cur.y << 7u), cur.y >> 25u);
+
+  cur = add64(t4_in, carry);
+  let o4 = cur.x & 0x3ffffffu;
+  carry = vec2<u32>((cur.x >> 26u) | (cur.y << 6u), cur.y >> 26u);
+
+  cur = add64(t5_in, carry);
+  let o5 = cur.x & 0x1ffffffu;
+  carry = vec2<u32>((cur.x >> 25u) | (cur.y << 7u), cur.y >> 25u);
+
+  cur = add64(t6_in, carry);
+  let o6 = cur.x & 0x3ffffffu;
+  carry = vec2<u32>((cur.x >> 26u) | (cur.y << 6u), cur.y >> 26u);
+
+  cur = add64(t7_in, carry);
+  let o7 = cur.x & 0x1ffffffu;
+  carry = vec2<u32>((cur.x >> 25u) | (cur.y << 7u), cur.y >> 25u);
+
+  cur = add64(t8_in, carry);
+  let o8 = cur.x & 0x3ffffffu;
+  carry = vec2<u32>((cur.x >> 26u) | (cur.y << 6u), cur.y >> 26u);
+
+  cur = add64(t9_in, carry);
+  let o9 = cur.x & 0x1ffffffu;
+  carry = vec2<u32>((cur.x >> 25u) | (cur.y << 7u), cur.y >> 25u);
+
+  let c0 = add64(mul_wide(carry.x, 19u), vec2<u32>(0u, carry.y * 19u));
+  let cur0 = add64(vec2<u32>(o0, 0u), c0);
+  o0 = cur0.x & 0x3ffffffu;
+  o1 += (cur0.x >> 26u) | (cur0.y << 6u);
+  return fe_carry(Fe(o0, o1, o2, o3, o4, o5, o6, o7, o8, o9));
 }
 
-fn fe_sq(a: array<u32, 10>) -> array<u32, 10> {
-  return fe_mul(a, a);
+// Completely unrolled branchless 10-limb multiplication (zero dynamic array indexing!)
+fn fe_mul(a: Fe, b: Fe) -> Fe {
+  let a0 = a.v0; let a1 = a.v1; let a2 = a.v2; let a3 = a.v3; let a4 = a.v4;
+  let a5 = a.v5; let a6 = a.v6; let a7 = a.v7; let a8 = a.v8; let a9 = a.v9;
+  let b0 = b.v0; let b1 = b.v1; let b2 = b.v2; let b3 = b.v3; let b4 = b.v4;
+  let b5 = b.v5; let b6 = b.v6; let b7 = b.v7; let b8 = b.v8; let b9 = b.v9;
+
+  let a1_2 = a1 << 1u; let a3_2 = a3 << 1u; let a5_2 = a5 << 1u; let a7_2 = a7 << 1u;
+  let b1_19 = b1 * 19u; let b2_19 = b2 * 19u; let b3_19 = b3 * 19u; let b4_19 = b4 * 19u;
+  let b5_19 = b5 * 19u; let b6_19 = b6 * 19u; let b7_19 = b7 * 19u; let b8_19 = b8 * 19u; let b9_19 = b9 * 19u;
+  let b1_38 = b1 * 38u; let b3_38 = b3 * 38u; let b5_38 = b5 * 38u; let b7_38 = b7 * 38u; let b9_38 = b9 * 38u;
+
+  var t0 = mul_wide(a0, b0);
+  t0 = add64(t0, mul_wide(a1, b9_38)); t0 = add64(t0, mul_wide(a2, b8_19)); t0 = add64(t0, mul_wide(a3, b7_38));
+  t0 = add64(t0, mul_wide(a4, b6_19)); t0 = add64(t0, mul_wide(a5, b5_38)); t0 = add64(t0, mul_wide(a6, b4_19));
+  t0 = add64(t0, mul_wide(a7, b3_38)); t0 = add64(t0, mul_wide(a8, b2_19)); t0 = add64(t0, mul_wide(a9, b1_38));
+
+  var t1 = mul_wide(a0, b1);
+  t1 = add64(t1, mul_wide(a1, b0));    t1 = add64(t1, mul_wide(a2, b9_19)); t1 = add64(t1, mul_wide(a3, b8_19));
+  t1 = add64(t1, mul_wide(a4, b7_19)); t1 = add64(t1, mul_wide(a5, b6_19)); t1 = add64(t1, mul_wide(a6, b5_19));
+  t1 = add64(t1, mul_wide(a7, b4_19)); t1 = add64(t1, mul_wide(a8, b3_19)); t1 = add64(t1, mul_wide(a9, b2_19));
+
+  var t2 = mul_wide(a0, b2);
+  t2 = add64(t2, mul_wide(a1_2, b1));  t2 = add64(t2, mul_wide(a2, b0));    t2 = add64(t2, mul_wide(a3, b9_38));
+  t2 = add64(t2, mul_wide(a4, b8_19)); t2 = add64(t2, mul_wide(a5, b7_38)); t2 = add64(t2, mul_wide(a6, b6_19));
+  t2 = add64(t2, mul_wide(a7, b5_38)); t2 = add64(t2, mul_wide(a8, b4_19)); t2 = add64(t2, mul_wide(a9, b3_38));
+
+  var t3 = mul_wide(a0, b3);
+  t3 = add64(t3, mul_wide(a1, b2));    t3 = add64(t3, mul_wide(a2, b1));    t3 = add64(t3, mul_wide(a3, b0));
+  t3 = add64(t3, mul_wide(a4, b9_19)); t3 = add64(t3, mul_wide(a5, b8_19)); t3 = add64(t3, mul_wide(a6, b7_19));
+  t3 = add64(t3, mul_wide(a7, b6_19)); t3 = add64(t3, mul_wide(a8, b5_19)); t3 = add64(t3, mul_wide(a9, b4_19));
+
+  var t4 = mul_wide(a0, b4);
+  t4 = add64(t4, mul_wide(a1_2, b3));  t4 = add64(t4, mul_wide(a2, b2));    t4 = add64(t4, mul_wide(a3_2, b1));
+  t4 = add64(t4, mul_wide(a4, b0));    t4 = add64(t4, mul_wide(a5, b9_38)); t4 = add64(t4, mul_wide(a6, b8_19));
+  t4 = add64(t4, mul_wide(a7, b7_38)); t4 = add64(t4, mul_wide(a8, b6_19)); t4 = add64(t4, mul_wide(a9, b5_38));
+
+  var t5 = mul_wide(a0, b5);
+  t5 = add64(t5, mul_wide(a1, b4));    t5 = add64(t5, mul_wide(a2, b3));    t5 = add64(t5, mul_wide(a3, b2));
+  t5 = add64(t5, mul_wide(a4, b1));    t5 = add64(t5, mul_wide(a5, b0));    t5 = add64(t5, mul_wide(a6, b9_19));
+  t5 = add64(t5, mul_wide(a7, b8_19)); t5 = add64(t5, mul_wide(a8, b7_19)); t5 = add64(t5, mul_wide(a9, b6_19));
+
+  var t6 = mul_wide(a0, b6);
+  t6 = add64(t6, mul_wide(a1_2, b5));  t6 = add64(t6, mul_wide(a2, b4));    t6 = add64(t6, mul_wide(a3_2, b3));
+  t6 = add64(t6, mul_wide(a4, b2));    t6 = add64(t6, mul_wide(a5_2, b1));  t6 = add64(t6, mul_wide(a6, b0));
+  t6 = add64(t6, mul_wide(a7, b9_38)); t6 = add64(t6, mul_wide(a8, b8_19)); t6 = add64(t6, mul_wide(a9, b7_38));
+
+  var t7 = mul_wide(a0, b7);
+  t7 = add64(t7, mul_wide(a1, b6));    t7 = add64(t7, mul_wide(a2, b5));    t7 = add64(t7, mul_wide(a3, b4));
+  t7 = add64(t7, mul_wide(a4, b3));    t7 = add64(t7, mul_wide(a5, b2));    t7 = add64(t7, mul_wide(a6, b1));
+  t7 = add64(t7, mul_wide(a7, b0));    t7 = add64(t7, mul_wide(a8, b9_19)); t7 = add64(t7, mul_wide(a9, b8_19));
+
+  var t8 = mul_wide(a0, b8);
+  t8 = add64(t8, mul_wide(a1_2, b7));  t8 = add64(t8, mul_wide(a2, b6));    t8 = add64(t8, mul_wide(a3_2, b5));
+  t8 = add64(t8, mul_wide(a4, b4));    t8 = add64(t8, mul_wide(a5_2, b3));  t8 = add64(t8, mul_wide(a6, b2));
+  t8 = add64(t8, mul_wide(a7_2, b1));  t8 = add64(t8, mul_wide(a8, b0));    t8 = add64(t8, mul_wide(a9, b9_38));
+
+  var t9 = mul_wide(a0, b9);
+  t9 = add64(t9, mul_wide(a1, b8));    t9 = add64(t9, mul_wide(a2, b7));    t9 = add64(t9, mul_wide(a3, b6));
+  t9 = add64(t9, mul_wide(a4, b5));    t9 = add64(t9, mul_wide(a5, b4));    t9 = add64(t9, mul_wide(a6, b3));
+  t9 = add64(t9, mul_wide(a7, b2));    t9 = add64(t9, mul_wide(a8, b1));    t9 = add64(t9, mul_wide(a9, b0));
+
+  return fe_reduce_acc(t0, t1, t2, t3, t4, t5, t6, t7, t8, t9);
 }
 
-fn fe_invert(z: array<u32, 10>) -> array<u32, 10> {
-  // Compute z^(2^255 - 21) via standard Ed25519 addition chain (~254 sq + 11 mul)
-  var t0 = fe_sq(z);       // 2^1
-  var t1 = fe_sq(t0);      // 2^2
-  t1 = fe_sq(t1);          // 2^3
-  t1 = fe_mul(z, t1);      // 2^3 + 1
-  t0 = fe_mul(t0, t1);     // 2^3 + 2^1 + 1 = 11
-  var t2 = fe_sq(t0);      // 22
-  t1 = fe_mul(t1, t2);     // 2^5 - 1
+// Symmetric 10-limb squaring: only 55 mul_wide calls instead of 100!
+fn fe_sq(a: Fe) -> Fe {
+  let a0 = a.v0; let a1 = a.v1; let a2 = a.v2; let a3 = a.v3; let a4 = a.v4;
+  let a5 = a.v5; let a6 = a.v6; let a7 = a.v7; let a8 = a.v8; let a9 = a.v9;
+
+  let d0 = a0 << 1u; let d1 = a1 << 1u; let d2 = a2 << 1u; let d3 = a3 << 1u; let d4 = a4 << 1u;
+  let q1 = a1 << 2u; let q3 = a3 << 2u;
+  let a5_38 = a5 * 38u;
+  let a6_19 = a6 * 19u; let a6_38 = a6 * 38u;
+  let a7_38 = a7 * 38u; let a7_76 = a7 * 76u;
+  let a8_19 = a8 * 19u; let a8_38 = a8 * 38u;
+  let a9_38 = a9 * 38u; let a9_76 = a9 * 76u;
+
+  var t0 = mul_wide(a0, a0);
+  t0 = add64(t0, mul_wide(a1, a9_76)); t0 = add64(t0, mul_wide(a2, a8_38));
+  t0 = add64(t0, mul_wide(a3, a7_76)); t0 = add64(t0, mul_wide(a4, a6_38));
+  t0 = add64(t0, mul_wide(a5, a5_38));
+
+  var t1 = mul_wide(d0, a1);
+  t1 = add64(t1, mul_wide(a2, a9_38)); t1 = add64(t1, mul_wide(a3, a8_38));
+  t1 = add64(t1, mul_wide(a4, a7_38)); t1 = add64(t1, mul_wide(a5, a6_38));
+
+  var t2 = mul_wide(d0, a2);
+  t2 = add64(t2, mul_wide(d1, a1));    t2 = add64(t2, mul_wide(a3, a9_76));
+  t2 = add64(t2, mul_wide(a4, a8_38)); t2 = add64(t2, mul_wide(a5, a7_76));
+  t2 = add64(t2, mul_wide(a6, a6_19));
+
+  var t3 = mul_wide(d0, a3);
+  t3 = add64(t3, mul_wide(d1, a2));    t3 = add64(t3, mul_wide(a4, a9_38));
+  t3 = add64(t3, mul_wide(a5, a8_38)); t3 = add64(t3, mul_wide(a6, a7_38));
+
+  var t4 = mul_wide(d0, a4);
+  t4 = add64(t4, mul_wide(q1, a3));    t4 = add64(t4, mul_wide(a2, a2));
+  t4 = add64(t4, mul_wide(a5, a9_76)); t4 = add64(t4, mul_wide(a6, a8_38));
+  t4 = add64(t4, mul_wide(a7, a7_38));
+
+  var t5 = mul_wide(d0, a5);
+  t5 = add64(t5, mul_wide(d1, a4));    t5 = add64(t5, mul_wide(d2, a3));
+  t5 = add64(t5, mul_wide(a6, a9_38)); t5 = add64(t5, mul_wide(a7, a8_38));
+
+  var t6 = mul_wide(d0, a6);
+  t6 = add64(t6, mul_wide(q1, a5));    t6 = add64(t6, mul_wide(d2, a4));
+  t6 = add64(t6, mul_wide(d3, a3));    t6 = add64(t6, mul_wide(a7, a9_76));
+  t6 = add64(t6, mul_wide(a8, a8_19));
+
+  var t7 = mul_wide(d0, a7);
+  t7 = add64(t7, mul_wide(d1, a6));    t7 = add64(t7, mul_wide(d2, a5));
+  t7 = add64(t7, mul_wide(d3, a4));    t7 = add64(t7, mul_wide(a8, a9_38));
+
+  var t8 = mul_wide(d0, a8);
+  t8 = add64(t8, mul_wide(q1, a7));    t8 = add64(t8, mul_wide(d2, a6));
+  t8 = add64(t8, mul_wide(q3, a5));    t8 = add64(t8, mul_wide(a4, a4));
+  t8 = add64(t8, mul_wide(a9, a9_38));
+
+  var t9 = mul_wide(d0, a9);
+  t9 = add64(t9, mul_wide(d1, a8));    t9 = add64(t9, mul_wide(d2, a7));
+  t9 = add64(t9, mul_wide(d3, a6));    t9 = add64(t9, mul_wide(d4, a5));
+
+  return fe_reduce_acc(t0, t1, t2, t3, t4, t5, t6, t7, t8, t9);
+}
+
+fn fe_invert(z: Fe) -> Fe {
+  var t0 = fe_sq(z);
+  var t1 = fe_sq(t0);
+  t1 = fe_sq(t1);
+  t1 = fe_mul(z, t1);
+  t0 = fe_mul(t0, t1);
+  var t2 = fe_sq(t0);
+  t1 = fe_mul(t1, t2);
   t2 = fe_sq(t1); for (var i = 1u; i < 5u; i++) { t2 = fe_sq(t2); }
-  t1 = fe_mul(t2, t1);     // 2^10 - 1
+  t1 = fe_mul(t2, t1);
   t2 = fe_sq(t1); for (var i = 1u; i < 10u; i++) { t2 = fe_sq(t2); }
-  t2 = fe_mul(t2, t1);     // 2^20 - 1
+  t2 = fe_mul(t2, t1);
   var t3 = fe_sq(t2); for (var i = 1u; i < 20u; i++) { t3 = fe_sq(t3); }
-  t2 = fe_mul(t3, t2);     // 2^40 - 1
+  t2 = fe_mul(t3, t2);
   t2 = fe_sq(t2); for (var i = 1u; i < 10u; i++) { t2 = fe_sq(t2); }
-  t1 = fe_mul(t2, t1);     // 2^50 - 1
+  t1 = fe_mul(t2, t1);
   t2 = fe_sq(t1); for (var i = 1u; i < 50u; i++) { t2 = fe_sq(t2); }
-  t2 = fe_mul(t2, t1);     // 2^100 - 1
+  t2 = fe_mul(t2, t1);
   t3 = fe_sq(t2); for (var i = 1u; i < 100u; i++) { t3 = fe_sq(t3); }
-  t2 = fe_mul(t3, t2);     // 2^200 - 1
+  t2 = fe_mul(t3, t2);
   t2 = fe_sq(t2); for (var i = 1u; i < 50u; i++) { t2 = fe_sq(t2); }
-  t1 = fe_mul(t2, t1);     // 2^250 - 1
+  t1 = fe_mul(t2, t1);
   t1 = fe_sq(t1); for (var i = 1u; i < 5u; i++) { t1 = fe_sq(t1); }
-  return fe_mul(t1, t0);   // 2^255 - 21
+  return fe_mul(t1, t0);
 }
 
-fn fe_reduce_canonical(a_in: array<u32, 10>) -> array<u32, 10> {
-  var a = fe_carry10(a_in);
-  // Check if a >= 2^255 - 19 by propagating (a + 19)
-  var q = (a[0] + 19u) >> 26u;
-  q = (a[1] + q) >> 25u;
-  q = (a[2] + q) >> 26u;
-  q = (a[3] + q) >> 25u;
-  q = (a[4] + q) >> 26u;
-  q = (a[5] + q) >> 25u;
-  q = (a[6] + q) >> 26u;
-  q = (a[7] + q) >> 25u;
-  q = (a[8] + q) >> 26u;
-  q = (a[9] + q) >> 25u;
-  // q == 1 iff a >= 2^255 - 19
-  a[0] += 19u * q;
+fn fe_reduce_canonical(a_in: Fe) -> Fe {
+  let a = fe_carry(a_in);
+  var v0 = a.v0; var v1 = a.v1; var v2 = a.v2; var v3 = a.v3; var v4 = a.v4;
+  var v5 = a.v5; var v6 = a.v6; var v7 = a.v7; var v8 = a.v8; var v9 = a.v9;
+  var q = (v0 + 19u) >> 26u;
+  q = (v1 + q) >> 25u; q = (v2 + q) >> 26u; q = (v3 + q) >> 25u; q = (v4 + q) >> 26u;
+  q = (v5 + q) >> 25u; q = (v6 + q) >> 26u; q = (v7 + q) >> 25u; q = (v8 + q) >> 26u;
+  q = (v9 + q) >> 25u;
+  v0 += 19u * q;
   var c: u32;
-  c = a[0] >> 26u; a[0] &= 0x3ffffffu; a[1] += c;
-  c = a[1] >> 25u; a[1] &= 0x1ffffffu; a[2] += c;
-  c = a[2] >> 26u; a[2] &= 0x3ffffffu; a[3] += c;
-  c = a[3] >> 25u; a[3] &= 0x1ffffffu; a[4] += c;
-  c = a[4] >> 26u; a[4] &= 0x3ffffffu; a[5] += c;
-  c = a[5] >> 25u; a[5] &= 0x1ffffffu; a[6] += c;
-  c = a[6] >> 26u; a[6] &= 0x3ffffffu; a[7] += c;
-  c = a[7] >> 25u; a[7] &= 0x1ffffffu; a[8] += c;
-  c = a[8] >> 26u; a[8] &= 0x3ffffffu; a[9] += c;
-  a[9] &= 0x1ffffffu;
-  return a;
+  c = v0 >> 26u; v0 &= 0x3ffffffu; v1 += c;
+  c = v1 >> 25u; v1 &= 0x1ffffffu; v2 += c;
+  c = v2 >> 26u; v2 &= 0x3ffffffu; v3 += c;
+  c = v3 >> 25u; v3 &= 0x1ffffffu; v4 += c;
+  c = v4 >> 26u; v4 &= 0x3ffffffu; v5 += c;
+  c = v5 >> 25u; v5 &= 0x1ffffffu; v6 += c;
+  c = v6 >> 26u; v6 &= 0x3ffffffu; v7 += c;
+  c = v7 >> 25u; v7 &= 0x1ffffffu; v8 += c;
+  c = v8 >> 26u; v8 &= 0x3ffffffu; v9 = (v9 + c) & 0x1ffffffu;
+  return Fe(v0, v1, v2, v3, v4, v5, v6, v7, v8, v9);
 }
 
-fn fe_pack_be_words(y_in: array<u32, 10>, sign_x: u32) -> array<u32, 8> {
-  // Pack 10 limbs (255 bits) into 8 little-endian bytes words, then byte-swap to big-endian words
+fn fe_pack_be_words(y_in: Fe, sign_x: u32) -> array<u32, 8> {
   let y = fe_reduce_canonical(y_in);
-  var le: array<u32, 8>;
-  le[0] = y[0] | (y[1] << 26u);
-  le[1] = (y[1] >> 6u) | (y[2] << 19u);
-  le[2] = (y[2] >> 13u) | (y[3] << 13u);
-  le[3] = (y[3] >> 19u) | (y[4] << 6u);
-  le[4] = y[5] | (y[6] << 25u);
-  le[5] = (y[6] >> 7u) | (y[7] << 19u);
-  le[6] = (y[7] >> 13u) | (y[8] << 12u);
-  le[7] = (y[8] >> 20u) | (y[9] << 6u) | (sign_x << 31u);
+  let le0 = y.v0 | (y.v1 << 26u);
+  let le1 = (y.v1 >> 6u) | (y.v2 << 19u);
+  let le2 = (y.v2 >> 13u) | (y.v3 << 13u);
+  let le3 = (y.v3 >> 19u) | (y.v4 << 6u);
+  let le4 = y.v5 | (y.v6 << 25u);
+  let le5 = (y.v6 >> 7u) | (y.v7 << 19u);
+  let le6 = (y.v7 >> 13u) | (y.v8 << 12u);
+  let le7 = (y.v8 >> 20u) | (y.v9 << 6u) | (sign_x << 31u);
   return array<u32, 8>(
-    bswap32(le[0]), bswap32(le[1]), bswap32(le[2]), bswap32(le[3]),
-    bswap32(le[4]), bswap32(le[5]), bswap32(le[6]), bswap32(le[7])
+    bswap32(le0), bswap32(le1), bswap32(le2), bswap32(le3),
+    bswap32(le4), bswap32(le5), bswap32(le6), bswap32(le7)
   );
 }
 
-fn load_niels(off: u32) -> array<u32, 10> {
-  var r: array<u32, 10>;
-  for (var i = 0u; i < 10u; i++) {
-    r[i] = niels_table[off + i];
-  }
-  return r;
+fn load_niels(off: u32) -> Fe {
+  return Fe(
+    niels_table[off],      niels_table[off + 1u], niels_table[off + 2u], niels_table[off + 3u], niels_table[off + 4u],
+    niels_table[off + 5u], niels_table[off + 6u], niels_table[off + 7u], niels_table[off + 8u], niels_table[off + 9u]
+  );
 }
 
 struct ExtPoint {
-  x: array<u32, 10>,
-  y: array<u32, 10>,
-  z: array<u32, 10>,
+  x: Fe,
+  y: Fe,
+  z: Fe,
 };
 
+// 8-bit windowed fixed-base scalar mult: ONLY 32 point additions per key (down from 64)!
 fn scalar_mult_base_proj(sc: array<u32, 8>) -> ExtPoint {
-  var pX = array<u32, 10>(0u,0u,0u,0u,0u,0u,0u,0u,0u,0u);
-  var pY = array<u32, 10>(1u,0u,0u,0u,0u,0u,0u,0u,0u,0u);
-  var pZ = array<u32, 10>(1u,0u,0u,0u,0u,0u,0u,0u,0u,0u);
-  var pT = array<u32, 10>(0u,0u,0u,0u,0u,0u,0u,0u,0u,0u);
+  var pX = fe_zero();
+  var pY = fe_one();
+  var pZ = fe_one();
+  var pT = fe_zero();
 
-  for (var w = 0u; w < 64u; w++) {
-    let word = sc[w >> 3u];
-    let shift = (w & 7u) * 4u;
-    let d = (word >> shift) & 0xfu;
+  for (var w = 0u; w < 32u; w++) {
+    let word = sc[w >> 2u];
+    let shift = (w & 3u) * 8u;
+    let d = (word >> shift) & 0xffu;
     if (d == 0u) { continue; }
-    let off = (w * 15u + (d - 1u)) * 30u;
+    let off = (w * 255u + (d - 1u)) * 30u;
     let n_ypx = load_niels(off);
     let n_ymx = load_niels(off + 10u);
     let n_xy2d = load_niels(off + 20u);
 
-    let ymx = fe_sub(pY, pX);
-    let A = fe_mul(ymx, n_ymx);
-    let ypx = fe_add(pY, pX);
-    let B = fe_mul(ypx, n_ypx);
+    let A = fe_mul(fe_sub(pY, pX), n_ymx);
+    let B = fe_mul(fe_add(pY, pX), n_ypx);
     let C = fe_mul(pT, n_xy2d);
     let D = fe_add(pZ, pZ);
     let E = fe_sub(B, A);
@@ -482,44 +604,47 @@ fn scalar_mult_base_proj(sc: array<u32, 8>) -> ExtPoint {
   return ExtPoint(pX, pY, pZ);
 }
 
-// ==================== Filters ====================
-fn check_prefix_ranges(pub_be: array<u32, 8>, count: u32) -> i32 {
-  for (var r = 0u; r < count; r++) {
-    let base = r * 16u;
-    var ge_lo = true;
-    for (var i = 0u; i < 8u; i++) {
-      let pv = pub_be[i];
-      let lv = filter_data[base + i];
-      if (pv != lv) {
-        ge_lo = pv > lv;
-        break;
-      }
+// ==================== Fast Filters ====================
+// Compare pub_be vs filter_data[off .. off+7]: -1 if pub < target, 0 if ==, 1 if >
+fn cmp_pub_filter(pub_be: array<u32, 8>, off: u32) -> i32 {
+  for (var i = 0u; i < 8u; i++) {
+    let a = pub_be[i];
+    let b = filter_data[off + i];
+    if (a != b) {
+      return select(1i, -1i, a < b);
     }
-    if (!ge_lo) { continue; }
-    var le_hi = true;
-    for (var i = 0u; i < 8u; i++) {
-      let pv = pub_be[i];
-      let hv = filter_data[base + 8u + i];
-      if (pv != hv) {
-        le_hi = pv < hv;
-        break;
-      }
-    }
-    if (le_hi) { return i32(r); }
   }
-  return -1;
+  return 0i;
+}
+
+// O(log N) binary search over sorted disjoint 256-bit pubkey intervals!
+fn check_prefix_ranges(pub_be: array<u32, 8>, count: u32) -> i32 {
+  var left = 0i;
+  var right = i32(count) - 1i;
+  while (left <= right) {
+    let mid = (left + right) >> 1u;
+    let base = u32(mid) * 16u;
+    if (cmp_pub_filter(pub_be, base) < 0i) {
+      right = mid - 1i;
+    } else if (cmp_pub_filter(pub_be, base + 8u) > 0i) {
+      left = mid + 1i;
+    } else {
+      return mid;
+    }
+  }
+  return -1i;
 }
 
 fn to_lower_ascii(c: u32) -> u32 {
   return select(c, c + 32u, c >= 65u && c <= 90u);
 }
 
-fn encode_base58_36(pub_be: array<u32, 8>, chk0: u32, out_str: ptr<function, array<u32, 56>>) -> u32 {
-  // Unpack 36 bytes big-endian
+// 4x faster radix-3364 (58^2) Base58 encoder on 16-bit chunks (pure u32 math, ~230 divs vs ~930)!
+fn encode_base58_36_fast(pub_be: array<u32, 8>, chk0: u32, out_str: ptr<function, array<u32, 56>>) -> u32 {
   var bytes: array<u32, 36>;
   for (var i = 0u; i < 8u; i++) {
     let w = pub_be[i];
-    bytes[i * 4u + 0u] = (w >> 24u) & 0xffu;
+    bytes[i * 4u] = (w >> 24u) & 0xffu;
     bytes[i * 4u + 1u] = (w >> 16u) & 0xffu;
     bytes[i * 4u + 2u] = (w >> 8u) & 0xffu;
     bytes[i * 4u + 3u] = w & 0xffu;
@@ -534,26 +659,43 @@ fn encode_base58_36(pub_be: array<u32, 8>, chk0: u32, out_str: ptr<function, arr
     zeros++;
   }
 
-  var b58: array<u32, 52>;
-  for (var i = 0u; i < 52u; i++) { b58[i] = 0u; }
+  var b3364: array<u32, 26>;
+  for (var i = 0u; i < 26u; i++) { b3364[i] = 0u; }
   var length = 0u;
+  var p = zeros;
 
-  for (var p = zeros; p < 36u; p++) {
+  if (((36u - p) & 1u) == 1u) {
     var carry = bytes[p];
+    p++;
     var i = 0u;
-    var j = 51i;
+    var j = 25i;
     while ((carry != 0u || i < length) && j >= 0i) {
-      carry += 256u * b58[u32(j)];
-      b58[u32(j)] = carry % 58u;
-      carry /= 58u;
+      carry += 256u * b3364[u32(j)];
+      b3364[u32(j)] = carry % 3364u;
+      carry /= 3364u;
       i++;
       j--;
     }
     length = i;
   }
 
-  var start = 52u - length;
-  while (start < 52u && b58[start] == 0u) {
+  while (p < 36u) {
+    var carry = (bytes[p] << 8u) | bytes[p + 1u];
+    p += 2u;
+    var i = 0u;
+    var j = 25i;
+    while ((carry != 0u || i < length) && j >= 0i) {
+      carry += 65536u * b3364[u32(j)];
+      b3364[u32(j)] = carry % 3364u;
+      carry /= 3364u;
+      i++;
+      j--;
+    }
+    length = i;
+  }
+
+  var start = 26u - length;
+  while (start < 26u && b3364[start] == 0u) {
     start++;
   }
 
@@ -562,16 +704,39 @@ fn encode_base58_36(pub_be: array<u32, 8>, chk0: u32, out_str: ptr<function, arr
     (*out_str)[out_idx] = 49u;
     out_idx++;
   }
-  for (var i = start; i < 52u; i++) {
-    (*out_str)[out_idx] = B58_CODES[b58[i]];
+  if (start < 26u) {
+    let first = b3364[start];
+    start++;
+    let hi = first / 58u;
+    let lo = first % 58u;
+    if (hi != 0u) {
+      (*out_str)[out_idx] = B58_CODES[hi];
+      out_idx++;
+    }
+    (*out_str)[out_idx] = B58_CODES[lo];
     out_idx++;
+    for (var i = start; i < 26u; i++) {
+      let v = b3364[i];
+      (*out_str)[out_idx] = B58_CODES[v / 58u];
+      (*out_str)[out_idx + 1u] = B58_CODES[v % 58u];
+      out_idx += 2u;
+    }
   }
   return out_idx;
 }
 
-// Pattern layout in filter_data (mode == 1):
-// header: [pattern_count] entries of (op: u32, len: u32, offset_in_chars: u32) => 3 u32 each
-// followed by packed ASCII chars (1 byte per char packed 4 per u32)
+// Indexed filter_data layout (mode == 1):
+//   [0]: has_suffix_mask (0/1)
+//   [1]: use_bucket_index (0/1)
+//   [2]: dict_op (0=prefix, 1=prefix1, 2=suffix, 3=contains)
+//   [3]: pattern_count
+//   [4 .. 109]: suffix_mod_mask (106 u32 = 3,364 bits)
+//   [110 .. 215]: pair_bitmap (106 u32 = 3,364 bits)
+//   [216 .. 3579]: bucket_table (3,364 u32: start_idx | (count << 16))
+//   [3580 .. 3580 + pattern_count*3 - 1]: pattern headers (op, len, char_byte_offset)
+//   followed by packed ASCII pattern bytes!
+const PAT_HDR_BASE: u32 = 3580u;
+
 fn get_pat_char(char_off: u32, idx: u32) -> u32 {
   let byte_pos = char_off + idx;
   let word = filter_data[byte_pos >> 2u];
@@ -593,19 +758,103 @@ fn match_at(s: ptr<function, array<u32, 56>>, s_len: u32, pos: u32, p_len: u32, 
   return true;
 }
 
+fn fold_b58_idx(ascii_c: u32, cs: u32) -> u32 {
+  if (cs == 1u) { return FOLD_CS1[ascii_c & 127u]; }
+  return FOLD_CS0[ascii_c & 127u];
+}
+
 fn check_full_b58(pub_be: array<u32, 8>) -> i32 {
   let chk0 = double_sha256_32_word0(pub_be);
-  var s: array<u32, 56>;
-  let s_len = encode_base58_36(pub_be, chk0, &s);
-  let p_count = params.pattern_count;
-  let cs = params.case_sensitive;
-  let match_all = params.match_all == 1u;
 
+  // 18-step overflow-free mod-3364 suffix bitmask pre-filter BEFORE Base58 encoding!
+  if (filter_data[0] == 1u) {
+    var rem = 0u;
+    for (var i = 0u; i < 8u; i++) {
+      let w = pub_be[i];
+      rem = ((rem << 16u) | (w >> 16u)) % 3364u;
+      rem = ((rem << 16u) | (w & 0xffffu)) % 3364u;
+    }
+    rem = ((rem << 16u) | (chk0 >> 16u)) % 3364u;
+    rem = ((rem << 16u) | (chk0 & 0xffffu)) % 3364u;
+    if (((filter_data[4u + (rem >> 5u)] >> (rem & 31u)) & 1u) == 0u) {
+      return -1i;
+    }
+  }
+
+  var s: array<u32, 56>;
+  let s_len = encode_base58_36_fast(pub_be, chk0, &s);
+  let cs = params.case_sensitive;
+
+  // Fast O(1) 2-character bucket index path for dictionary searches (up to 4,096 words!)
+  if (filter_data[1] == 1u) {
+    let op = filter_data[2];
+    if (op == 0u || op == 1u) {
+      let pos = op; // 0 or 1
+      if (s_len < pos + 2u) { return -1i; }
+      let key = fold_b58_idx(s[pos], cs) * 58u + fold_b58_idx(s[pos + 1u], cs);
+      let entry = filter_data[216u + key];
+      let cnt = entry >> 16u;
+      if (cnt == 0u) { return -1i; }
+      let start = entry & 0xffffu;
+      for (var k = 0u; k < cnt; k++) {
+        let p = start + k;
+        let hdr = PAT_HDR_BASE + p * 3u;
+        if (match_at(&s, s_len, pos, filter_data[hdr + 1u], filter_data[hdr + 2u], cs)) {
+          return i32(p);
+        }
+      }
+      return -1i;
+    }
+    if (op == 2u) {
+      if (s_len < 2u) { return -1i; }
+      let key = fold_b58_idx(s[s_len - 2u], cs) * 58u + fold_b58_idx(s[s_len - 1u], cs);
+      let entry = filter_data[216u + key];
+      let cnt = entry >> 16u;
+      if (cnt == 0u) { return -1i; }
+      let start = entry & 0xffffu;
+      for (var k = 0u; k < cnt; k++) {
+        let p = start + k;
+        let hdr = PAT_HDR_BASE + p * 3u;
+        let p_len = filter_data[hdr + 1u];
+        if (s_len >= p_len && match_at(&s, s_len, s_len - p_len, p_len, filter_data[hdr + 2u], cs)) {
+          return i32(p);
+        }
+      }
+      return -1i;
+    }
+    // op == 3 (contains): fast 3,364-bit pair_bitmap scan + bucket lookup!
+    if (s_len < 2u) { return -1i; }
+    var prev_idx = fold_b58_idx(s[0], cs);
+    for (var pos = 0u; pos < s_len - 1u; pos++) {
+      let next_idx = fold_b58_idx(s[pos + 1u], cs);
+      let key = prev_idx * 58u + next_idx;
+      prev_idx = next_idx;
+      if (((filter_data[110u + (key >> 5u)] >> (key & 31u)) & 1u) == 0u) {
+        continue;
+      }
+      let entry = filter_data[216u + key];
+      let cnt = entry >> 16u;
+      let start = entry & 0xffffu;
+      for (var k = 0u; k < cnt; k++) {
+        let p = start + k;
+        let hdr = PAT_HDR_BASE + p * 3u;
+        if (match_at(&s, s_len, pos, filter_data[hdr + 1u], filter_data[hdr + 2u], cs)) {
+          return i32(p);
+        }
+      }
+    }
+    return -1i;
+  }
+
+  // Fallback path for small multi-clause AND ('parts' mode: 1..3 patterns) or 1-char dictionary words
+  let p_count = filter_data[3];
+  let match_all = params.match_all == 1u;
   var all_ok = true;
   for (var p = 0u; p < p_count; p++) {
-    let op = filter_data[p * 3u];
-    let p_len = filter_data[p * 3u + 1u];
-    let char_off = filter_data[p * 3u + 2u];
+    let hdr = PAT_HDR_BASE + p * 3u;
+    let op = filter_data[hdr];
+    let p_len = filter_data[hdr + 1u];
+    let char_off = filter_data[hdr + 2u];
     var ok = false;
 
     if (op == 0u) {
@@ -634,85 +883,86 @@ fn check_full_b58(pub_be: array<u32, 8>) -> i32 {
       if (ok) { return i32(p); }
     }
   }
-  if (match_all && all_ok && p_count > 0u) { return 0; }
-  return -1;
+  if (match_all && all_ok && p_count > 0u) { return 0i; }
+  return -1i;
+}
+
+fn derive_seed(tid: u32, b: u32) -> array<u32, 8> {
+  var sd = array<u32, 8>(
+    params.seed_base0.x, params.seed_base0.y, params.seed_base0.z, params.seed_base0.w,
+    params.seed_base1.x, params.seed_base1.y, params.seed_base1.z, params.seed_base1.w
+  );
+  let ctr_lo = params.dispatch_offset_lo + tid * 4u + b;
+  let carry = select(0u, 1u, ctr_lo < params.dispatch_offset_lo);
+  sd[0] = sd[0] ^ ctr_lo;
+  sd[1] = sd[1] + params.dispatch_offset_hi + carry;
+  sd[2] = sd[2] + tid * 2654435761u + b * 40503u;
+  return sd;
+}
+
+fn process_candidate(pt_x: Fe, pt_y: Fe, zinv: Fe, sd: array<u32, 8>) {
+  let ax = fe_reduce_canonical(fe_mul(pt_x, zinv));
+  let ay = fe_mul(pt_y, zinv);
+  let pub_be = fe_pack_be_words(ay, ax.v0 & 1u);
+
+  var hit: i32 = -1i;
+  if (params.mode == 0u) {
+    hit = check_prefix_ranges(pub_be, params.pattern_count);
+  } else {
+    hit = check_full_b58(pub_be);
+  }
+
+  if (hit >= 0i) {
+    let slot = atomicAdd(&res_counter.count, 1u);
+    if (slot < params.max_results) {
+      results[slot].seed = sd;
+      results[slot].match_idx = u32(hit);
+      results[slot]._pad = 0u;
+    }
+  }
 }
 
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let tid = gid.x;
-  const BATCH: u32 = 4u;
 
-  var xs: array<array<u32, 10>, 4>;
-  var ys: array<array<u32, 10>, 4>;
-  var zs: array<array<u32, 10>, 4>;
-  var pp: array<array<u32, 10>, 4>;
-  var seeds: array<array<u32, 8>, 4>;
+  // Unrolled 4-key batch per thread: zero dynamic array indexing, 1 modular inverse per 4 keys!
+  let sd0 = derive_seed(tid, 0u);
+  let pt0 = scalar_mult_base_proj(sha512_seed_to_scalar(sd0));
 
-  // Derive 4 unique 32-byte seeds per thread invocation
-  for (var b = 0u; b < BATCH; b++) {
-    var sd = array<u32, 8>(
-      params.seed_base0.x, params.seed_base0.y, params.seed_base0.z, params.seed_base0.w,
-      params.seed_base1.x, params.seed_base1.y, params.seed_base1.z, params.seed_base1.w
-    );
-    let ctr_lo = params.dispatch_offset_lo + tid * BATCH + b;
-    let carry = select(0u, 1u, ctr_lo < params.dispatch_offset_lo);
-    sd[0] = sd[0] ^ ctr_lo;
-    sd[1] = sd[1] + params.dispatch_offset_hi + carry;
-    sd[2] = sd[2] + tid * 2654435761u + b * 40503u;
-    seeds[b] = sd;
+  let sd1 = derive_seed(tid, 1u);
+  let pt1 = scalar_mult_base_proj(sha512_seed_to_scalar(sd1));
+  let pp1 = fe_mul(pt0.z, pt1.z);
 
-    let sc = sha512_seed_to_scalar(sd);
-    let pt = scalar_mult_base_proj(sc);
-    xs[b] = pt.x;
-    ys[b] = pt.y;
-    zs[b] = pt.z;
-    if (b == 0u) {
-      pp[0] = pt.z;
-    } else {
-      pp[b] = fe_mul(pp[b - 1u], pt.z);
-    }
-  }
+  let sd2 = derive_seed(tid, 2u);
+  let pt2 = scalar_mult_base_proj(sha512_seed_to_scalar(sd2));
+  let pp2 = fe_mul(pp1, pt2.z);
 
-  // Montgomery batch inversion (1 inverse for 4 keys!)
-  var inv = fe_invert(pp[BATCH - 1u]);
+  let sd3 = derive_seed(tid, 3u);
+  let pt3 = scalar_mult_base_proj(sha512_seed_to_scalar(sd3));
+  let pp3 = fe_mul(pp2, pt3.z);
 
-  for (var bi = 0u; bi < BATCH; bi++) {
-    let b = (BATCH - 1u) - bi;
-    var zinv: array<u32, 10>;
-    if (b > 0u) {
-      zinv = fe_mul(inv, pp[b - 1u]);
-      inv = fe_mul(inv, zs[b]);
-    } else {
-      zinv = inv;
-    }
-    let ax = fe_reduce_canonical(fe_mul(xs[b], zinv));
-    let ay = fe_mul(ys[b], zinv);
-    let sign_x = ax[0] & 1u;
-    let pub_be = fe_pack_be_words(ay, sign_x);
+  var inv = fe_invert(pp3);
 
-    var hit: i32 = -1;
-    if (params.mode == 0u) {
-      hit = check_prefix_ranges(pub_be, params.pattern_count);
-    } else {
-      hit = check_full_b58(pub_be);
-    }
+  let zinv3 = fe_mul(inv, pp2);
+  inv = fe_mul(inv, pt3.z);
+  process_candidate(pt3.x, pt3.y, zinv3, sd3);
 
-    if (hit >= 0) {
-      let slot = atomicAdd(&res_counter.count, 1u);
-      if (slot < params.max_results) {
-        results[slot].seed = seeds[b];
-        results[slot].match_idx = u32(hit);
-        results[slot]._pad = 0u;
-      }
-    }
-  }
+  let zinv2 = fe_mul(inv, pp1);
+  inv = fe_mul(inv, pt2.z);
+  process_candidate(pt2.x, pt2.y, zinv2, sd2);
+
+  let zinv1 = fe_mul(inv, pt0.z);
+  let zinv0 = fe_mul(inv, pt1.z);
+  process_candidate(pt1.x, pt1.y, zinv1, sd1);
+  process_candidate(pt0.x, pt0.y, zinv0, sd0);
 }
 `;
 
   const MAX_RESULTS = 64;
   const WORKGROUP_SIZE = 64;
   const KEYS_PER_THREAD = 4;
+  const PAT_HDR_BASE = 3580;
 
   function u32beToBytes32(words) {
     const out = new Uint8Array(32);
@@ -735,26 +985,73 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 
   /**
-   * Pack full_b58 patterns into Uint32Array matching the WGSL shader layout:
-   *  [pattern_count * 3] u32 header: (op, len, char_byte_offset)
-   *  followed by packed ASCII bytes (4 per u32, little-endian)
+   * Pack full_b58 GPU filter including optional 3,364-bit suffix_mod_mask and
+   * O(1) 2-character bucket index + pair_bitmap matching WGSL layout!
    */
-  function packFullB58Filter(patterns) {
-    const headerBytes = patterns.length * 12;
+  function packFullB58Filter(spec) {
+    const B58 = root.AEBase58;
+    const rawPatterns = spec.patterns || [];
+    const cs = Boolean(spec.caseSensitive);
+    const foldTable = cs ? B58.FOLD_CS1 : B58.FOLD_CS0;
+    const useBucket = Boolean(spec.useBucketIndex && rawPatterns.length > 0);
+    const dictOp = spec.dictOp || 0;
+
+    let orderedPatterns = rawPatterns;
+    const pairBitmap = new Uint32Array(106);
+    const bucketTable = new Uint32Array(3364);
+
+    if (useBucket) {
+      // Group patterns by 2-char Base58 key [0..3363]
+      const groups = new Array(3364);
+      for (let i = 0; i < rawPatterns.length; i++) {
+        const p = rawPatterns[i];
+        const t = p.text;
+        const c0 = dictOp === 2 ? t.charCodeAt(t.length - 2) : t.charCodeAt(0);
+        const c1 = dictOp === 2 ? t.charCodeAt(t.length - 1) : t.charCodeAt(1);
+        const key = foldTable[c0 & 127] * 58 + foldTable[c1 & 127];
+        if (!groups[key]) groups[key] = [];
+        groups[key].push(p);
+      }
+      orderedPatterns = [];
+      for (let key = 0; key < 3364; key++) {
+        const g = groups[key];
+        if (!g || g.length === 0) continue;
+        // Longest pattern first inside bucket
+        g.sort((a, b) => b.text.length - a.text.length);
+        const start = orderedPatterns.length;
+        const cnt = Math.min(0xffff, g.length);
+        bucketTable[key] = (start & 0xffff) | (cnt << 16);
+        pairBitmap[key >>> 5] |= 1 << (key & 31);
+        for (let k = 0; k < cnt; k++) orderedPatterns.push(g[k]);
+      }
+    }
+
+    const headerU32 = PAT_HDR_BASE + orderedPatterns.length * 3;
+    const headerBytes = headerU32 * 4;
     let totalCharBytes = 0;
-    for (const p of patterns) totalCharBytes += p.text.length;
-    const totalBytes = Math.max(16, headerBytes + totalCharBytes);
-    const totalU32 = Math.ceil(totalBytes / 4);
+    for (const p of orderedPatterns) totalCharBytes += p.text.length;
+    const totalU32 = Math.max(headerU32 + 1, Math.ceil((headerBytes + totalCharBytes) / 4));
     const buf = new ArrayBuffer(totalU32 * 4);
     const u32 = new Uint32Array(buf);
     const u8 = new Uint8Array(buf);
 
+    u32[0] = spec.suffixModMask ? 1 : 0;
+    u32[1] = useBucket ? 1 : 0;
+    u32[2] = dictOp;
+    u32[3] = orderedPatterns.length;
+    if (spec.suffixModMask) u32.set(spec.suffixModMask, 4);
+    if (useBucket) {
+      u32.set(pairBitmap, 110);
+      u32.set(bucketTable, 216);
+    }
+
     let charOff = headerBytes;
-    for (let i = 0; i < patterns.length; i++) {
-      const p = patterns[i];
-      u32[i * 3] = p.op;
-      u32[i * 3 + 1] = p.text.length;
-      u32[i * 3 + 2] = charOff;
+    for (let i = 0; i < orderedPatterns.length; i++) {
+      const p = orderedPatterns[i];
+      const hdr = PAT_HDR_BASE + i * 3;
+      u32[hdr] = p.op;
+      u32[hdr + 1] = p.text.length;
+      u32[hdr + 2] = charOff;
       for (let k = 0; k < p.text.length; k++) {
         u8[charOff + k] = p.text.charCodeAt(k) & 0xff;
       }
@@ -774,7 +1071,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       this.running = false;
       this.initialized = false;
       this.initError = null;
-      this.workgroups = 128; // Auto-tuned during init/benchmark
+      this.workgroups = 256;
     }
 
     async init() {
@@ -808,8 +1105,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
           this.initialized = false;
         });
 
-        // Upload 4-bit fixed-base Niels table (115.2 KB)
-        const tableData = root.AECrypto.getNielsTable10Limb();
+        // Upload 8-bit fixed-base Niels table (32 x 255 points = 979.2 KB)
+        const tableData = root.AECrypto.getNielsTable8Bit10Limb();
         this.nielsBuffer = this.device.createBuffer({
           size: tableData.byteLength,
           usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
@@ -817,7 +1114,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         this.device.queue.writeBuffer(this.nielsBuffer, 0, tableData);
 
         const shaderModule = this.device.createShaderModule({ code: WGSL_SHADER });
-        // Check compilation errors early
         if (shaderModule.getCompilationInfo) {
           const info = await shaderModule.getCompilationInfo();
           const errs = info.messages.filter((m) => m.type === 'error');
@@ -848,8 +1144,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     /**
-     * Quick correctness self-test: run 1 thread for a known random seed and verify
-     * that our WGSL Ed25519 + SHA-512 produces the EXACT same result as CPU!
+     * Self-test: verifies BOTH prefix_range (mode 0) and full_b58 + radix-3364 Base58 (mode 1)
+     * against CPU Ed25519 + Base58Check on a fresh random key!
      */
     async selfTest() {
       if (!this.initialized) {
@@ -858,61 +1154,47 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       }
       const cryptoApi = root.AECrypto;
       const b58 = root.AEBase58;
-      // Use a fixed base seed and ask GPU to match the pubkey of (seed_base ^ 0)
       const seedBytes = new Uint8Array(32);
       crypto.getRandomValues(seedBytes);
       const seedWords = bytes32ToU32BE(seedBytes);
-      // Mirror WGSL seed derivation for tid=0, b=0, dispatch_offset=0
-      const sd0 = new Uint32Array(seedWords);
-      const sdBytes = u32beToBytes32(sd0);
-      const expectedPub = cryptoApi.getPublicKeyFromSeed(sdBytes);
+      const expectedPub = cryptoApi.getPublicKeyFromSeed(seedBytes);
       const expectedWords = bytes32ToU32BE(expectedPub);
+      const expectedAkBody = b58.encodeBase58Check(expectedPub, 'ak', cryptoApi.sha256).slice(3);
 
-      // Build exact single-point pubkey range [expectedPub, expectedPub]
+      // 1. Test mode 0 (binary search on exact single-point pubkey range)
       const rangeBuf = new Uint32Array(16);
       rangeBuf.set(expectedWords, 0);
       rangeBuf.set(expectedWords, 8);
 
-      const hits = await this._runSingleDispatch(seedWords, 0, 0, 0, 1, 0, 0, rangeBuf, 1);
-      if (hits.length === 0) {
-        // Double check with full_b58 mode too
-        return false;
-      }
-      // Verify the returned seed reproduces expectedPub on CPU
-      const gotSeed = u32beToBytes32(hits[0].seed);
-      const gotPub = cryptoApi.getPublicKeyFromSeed(gotSeed);
+      const hits0 = await this._runSingleDispatch(seedWords, 0, 0, 0, 1, 0, 0, rangeBuf, 1);
+      if (hits0.length === 0) return false;
+      const gotPub = cryptoApi.getPublicKeyFromSeed(u32beToBytes32(hits0[0].seed));
       for (let i = 0; i < 32; i++) {
         if (gotPub[i] !== expectedPub[i]) return false;
       }
+
+      // 2. Test mode 1 (on-GPU double SHA-256 + mod3364 suffix mask + radix-3364 Base58 + bucket index!)
+      const tail4 = expectedAkBody.slice(-4);
+      const filter1 = packFullB58Filter({
+        caseSensitive: true,
+        useBucketIndex: true,
+        dictOp: 2,
+        suffixModMask: b58.buildSuffixMod3364Mask([tail4], true),
+        patterns: [{ op: 2, text: tail4 }],
+      });
+      const hits1 = await this._runSingleDispatch(seedWords, 0, 0, 1, 1, 0, 1, filter1, 1);
+      if (hits1.length === 0) return false;
+
       return true;
     }
 
-    async _runSingleDispatch(seedWords, offsetLo, offsetHi, mode, patCount, matchAll, cs, filterU32, workgroups) {
+    _createPipelineSlot(filterBuf) {
       const device = this.device;
-      const paramsArr = new Uint32Array(16);
-      paramsArr.set(seedWords, 0);
-      paramsArr[8] = offsetLo >>> 0;
-      paramsArr[9] = offsetHi >>> 0;
-      paramsArr[10] = mode;
-      paramsArr[11] = patCount;
-      paramsArr[12] = matchAll;
-      paramsArr[13] = cs;
-      paramsArr[14] = MAX_RESULTS;
-      paramsArr[15] = KEYS_PER_THREAD;
-
+      const resByteSize = MAX_RESULTS * 40;
       const paramsBuf = device.createBuffer({
-        size: paramsArr.byteLength,
+        size: 64,
         usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
       });
-      device.queue.writeBuffer(paramsBuf, 0, paramsArr);
-
-      const filterBuf = device.createBuffer({
-        size: Math.max(16, filterU32.byteLength),
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-      });
-      device.queue.writeBuffer(filterBuf, 0, filterU32);
-
-      const resByteSize = MAX_RESULTS * 40; // 8 u32 seed + 2 u32 meta = 40 bytes
       const resBuf = device.createBuffer({
         size: resByteSize,
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
@@ -921,8 +1203,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         size: 4,
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
       });
-      device.queue.writeBuffer(ctrBuf, 0, new Uint32Array([0]));
-
       const readCtr = device.createBuffer({
         size: 4,
         usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
@@ -931,7 +1211,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         size: resByteSize,
         usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
       });
-
       const bindGroup = device.createBindGroup({
         layout: this.pipeline.getBindGroupLayout(0),
         entries: [
@@ -942,25 +1221,63 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
           { binding: 4, resource: { buffer: ctrBuf } },
         ],
       });
+      return { paramsBuf, resBuf, ctrBuf, readCtr, readRes, bindGroup, resByteSize };
+    }
+
+    _destroyPipelineSlot(slot) {
+      slot.paramsBuf.destroy();
+      slot.resBuf.destroy();
+      slot.ctrBuf.destroy();
+      slot.readCtr.destroy();
+      slot.readRes.destroy();
+    }
+
+    _submitSlot(slot, paramsArr, offsetLo, offsetHi, workgroups, zeroCtr) {
+      const device = this.device;
+      paramsArr[8] = offsetLo >>> 0;
+      paramsArr[9] = offsetHi >>> 0;
+      device.queue.writeBuffer(slot.paramsBuf, 0, paramsArr);
+      device.queue.writeBuffer(slot.ctrBuf, 0, zeroCtr);
 
       const encoder = device.createCommandEncoder();
       const pass = encoder.beginComputePass();
       pass.setPipeline(this.pipeline);
-      pass.setBindGroup(0, bindGroup);
+      pass.setBindGroup(0, slot.bindGroup);
       pass.dispatchWorkgroups(workgroups);
       pass.end();
-      encoder.copyBufferToBuffer(ctrBuf, 0, readCtr, 0, 4);
-      encoder.copyBufferToBuffer(resBuf, 0, readRes, 0, resByteSize);
+      encoder.copyBufferToBuffer(slot.ctrBuf, 0, slot.readCtr, 0, 4);
+      encoder.copyBufferToBuffer(slot.resBuf, 0, slot.readRes, 0, slot.resByteSize);
       device.queue.submit([encoder.finish()]);
+    }
 
-      await readCtr.mapAsync(GPUMapMode.READ);
-      const count = Math.min(MAX_RESULTS, new Uint32Array(readCtr.getMappedRange())[0]);
-      readCtr.unmap();
+    async _runSingleDispatch(seedWords, offsetLo, offsetHi, mode, patCount, matchAll, cs, filterU32, workgroups) {
+      const device = this.device;
+      const filterBuf = device.createBuffer({
+        size: Math.max(16, filterU32.byteLength),
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      });
+      device.queue.writeBuffer(filterBuf, 0, filterU32);
+
+      const slot = this._createPipelineSlot(filterBuf);
+      const paramsArr = new Uint32Array(16);
+      paramsArr.set(seedWords, 0);
+      paramsArr[10] = mode;
+      paramsArr[11] = patCount;
+      paramsArr[12] = matchAll;
+      paramsArr[13] = cs;
+      paramsArr[14] = MAX_RESULTS;
+      paramsArr[15] = KEYS_PER_THREAD;
+
+      this._submitSlot(slot, paramsArr, offsetLo, offsetHi, workgroups, new Uint32Array([0]));
+
+      await slot.readCtr.mapAsync(GPUMapMode.READ);
+      const count = Math.min(MAX_RESULTS, new Uint32Array(slot.readCtr.getMappedRange())[0]);
+      slot.readCtr.unmap();
 
       const hits = [];
       if (count > 0) {
-        await readRes.mapAsync(GPUMapMode.READ);
-        const view = new Uint32Array(readRes.getMappedRange());
+        await slot.readRes.mapAsync(GPUMapMode.READ);
+        const view = new Uint32Array(slot.readRes.getMappedRange());
         for (let i = 0; i < count; i++) {
           const base = i * 10;
           hits.push({
@@ -968,16 +1285,56 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             matchIdx: view[base + 8],
           });
         }
-        readRes.unmap();
+        slot.readRes.unmap();
       }
 
-      paramsBuf.destroy();
+      this._destroyPipelineSlot(slot);
       filterBuf.destroy();
-      resBuf.destroy();
-      ctrBuf.destroy();
-      readCtr.destroy();
-      readRes.destroy();
       return hits;
+    }
+
+    /**
+     * Measure pipelined double-buffered throughput for `passes` dispatches.
+     */
+    async _measurePipelinedRate(seedWords, mode, patCount, cs, filterU32, workgroups, passes) {
+      const device = this.device;
+      const filterBuf = device.createBuffer({
+        size: Math.max(16, filterU32.byteLength),
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      });
+      device.queue.writeBuffer(filterBuf, 0, filterU32);
+
+      const slots = [this._createPipelineSlot(filterBuf), this._createPipelineSlot(filterBuf)];
+      const paramsArr = new Uint32Array(16);
+      paramsArr.set(seedWords, 0);
+      paramsArr[10] = mode;
+      paramsArr[11] = patCount;
+      paramsArr[12] = 0;
+      paramsArr[13] = cs;
+      paramsArr[14] = MAX_RESULTS;
+      paramsArr[15] = KEYS_PER_THREAD;
+      const zeroCtr = new Uint32Array([0]);
+      const keysPerDispatch = workgroups * WORKGROUP_SIZE * KEYS_PER_THREAD;
+
+      const t0 = performance.now();
+      this._submitSlot(slots[0], paramsArr, 100000, 0, workgroups, zeroCtr);
+      for (let p = 1; p < passes; p++) {
+        const nextIdx = p & 1;
+        const prevIdx = (p - 1) & 1;
+        this._submitSlot(slots[nextIdx], paramsArr, 100000 + p * keysPerDispatch, 0, workgroups, zeroCtr);
+        await slots[prevIdx].readCtr.mapAsync(GPUMapMode.READ);
+        slots[prevIdx].readCtr.unmap();
+      }
+      const lastSlot = slots[(passes - 1) & 1];
+      await lastSlot.readCtr.mapAsync(GPUMapMode.READ);
+      lastSlot.readCtr.unmap();
+      const dt = (performance.now() - t0) / 1000;
+
+      this._destroyPipelineSlot(slots[0]);
+      this._destroyPipelineSlot(slots[1]);
+      filterBuf.destroy();
+
+      return (passes * keysPerDispatch) / Math.max(0.005, dt);
     }
 
     async benchmark() {
@@ -992,55 +1349,38 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       const seedBytes = new Uint8Array(32);
       crypto.getRandomValues(seedBytes);
       const seedWords = bytes32ToU32BE(seedBytes);
-      // Unmatchable range [0..0] so we measure raw throughput without result overhead
       const dummyRange = new Uint32Array(16);
 
-      // Multi-stage warmup to compile shader fully and ramp GPU clock out of idle
-      await this._runSingleDispatch(seedWords, 0, 0, 0, 1, 0, 0, dummyRange, 64);
-      await this._runSingleDispatch(seedWords, 10000, 0, 0, 1, 0, 0, dummyRange, 128);
+      // Multi-stage warmup to compile shader and boost GPU clock
+      await this._runSingleDispatch(seedWords, 0, 0, 0, 1, 0, 0, dummyRange, 128);
+      await this._runSingleDispatch(seedWords, 50000, 0, 0, 1, 0, 0, dummyRange, 256);
 
-      // Tune workgroups to aim for ~60-120ms per dispatch (good throughput & smooth UI)
-      let wg = 256;
+      // Auto-tune workgroups for ~50-90ms per dispatch
+      let wg = 512;
       const tuneT0 = performance.now();
-      await this._runSingleDispatch(seedWords, 40000, 0, 0, 1, 0, 0, dummyRange, wg);
+      await this._runSingleDispatch(seedWords, 100000, 0, 0, 1, 0, 0, dummyRange, wg);
       const tuneDt = performance.now() - tuneT0;
-      if (tuneDt < 50) {
-        wg = Math.min(2048, Math.max(128, Math.round((wg * 85) / Math.max(8, tuneDt))));
-      } else if (tuneDt > 180) {
-        wg = Math.max(64, Math.round((wg * 90) / tuneDt));
+      if (tuneDt < 45) {
+        wg = Math.min(4096, Math.max(256, Math.round((wg * 70) / Math.max(6, tuneDt))));
+      } else if (tuneDt > 150) {
+        wg = Math.max(64, Math.round((wg * 70) / tuneDt));
       }
-      // Round to multiple of 32 for clean GPU scheduling
-      wg = Math.max(32, Math.round(wg / 32) * 32);
+      wg = Math.max(64, Math.round(wg / 64) * 64);
       this.workgroups = wg;
 
-      // Extra warmup at tuned workgroup size so clocks stabilize
-      await this._runSingleDispatch(seedWords, 200000, 0, 0, 1, 0, 0, dummyRange, wg);
+      // Measure sustained pipelined prefix_range throughput over 4 dispatches
+      const ratePrefix = await this._measurePipelinedRate(seedWords, 0, 1, 0, dummyRange, wg, 4);
 
-      // Measure prefix_range over 3 dispatches and take the median rate
-      const keysPerDispatch = wg * WORKGROUP_SIZE * KEYS_PER_THREAD;
-      const prefixRates = [];
-      for (let run = 0; run < 3; run++) {
-        const t0 = performance.now();
-        await this._runSingleDispatch(seedWords, 500000 + run * 100000, 0, 0, 1, 0, 0, dummyRange, wg);
-        const dt = (performance.now() - t0) / 1000;
-        prefixRates.push(keysPerDispatch / Math.max(0.005, dt));
-      }
-      prefixRates.sort((a, b) => a - b);
-      const ratePrefix = prefixRates[1];
-
-      // Measure full_b58 over 2 dispatches (after 1 warmup) and take the higher/stable average
-      const dummyPat = packFullB58Filter([{ op: 2, text: 'ZZZZZZZZZZ' }]);
-      const wgFull = Math.max(32, Math.floor(wg / 2));
-      const keysFull = wgFull * WORKGROUP_SIZE * KEYS_PER_THREAD;
-      await this._runSingleDispatch(seedWords, 850000, 0, 1, 1, 0, 1, dummyPat, wgFull);
-      const fullRates = [];
-      for (let run = 0; run < 2; run++) {
-        const t1 = performance.now();
-        await this._runSingleDispatch(seedWords, 900000 + run * 100000, 0, 1, 1, 0, 1, dummyPat, wgFull);
-        const dtFull = (performance.now() - t1) / 1000;
-        fullRates.push(keysFull / Math.max(0.005, dtFull));
-      }
-      const rateFull = (fullRates[0] + fullRates[1]) / 2;
+      // Measure sustained pipelined full_b58 throughput (prefix1 dictionary-style bucket lookup)
+      const dummyPat = packFullB58Filter({
+        caseSensitive: true,
+        useBucketIndex: true,
+        dictOp: 1,
+        suffixModMask: null,
+        patterns: [{ op: 1, text: 'ZZZZZZZZZZ' }],
+      });
+      const wgFull = Math.max(64, Math.round((wg * 0.75) / 64) * 64);
+      const rateFull = await this._measurePipelinedRate(seedWords, 1, 1, 1, dummyPat, wgFull, 3);
 
       return {
         ratePrefix,
@@ -1069,7 +1409,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       const patCount = isPrefixRange ? gpuSpec.rangeCount : gpuSpec.patterns.length;
       const matchAll = isPrefixRange ? 0 : (gpuSpec.matchAll ? 1 : 0);
       const cs = isPrefixRange ? 0 : (gpuSpec.caseSensitive ? 1 : 0);
-      const filterU32 = isPrefixRange ? gpuSpec.rangeBuffer : packFullB58Filter(gpuSpec.patterns);
+      const filterU32 = isPrefixRange ? gpuSpec.rangeBuffer : packFullB58Filter(gpuSpec);
 
       const device = this.device;
       const filterBuf = device.createBuffer({
@@ -1078,38 +1418,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       });
       device.queue.writeBuffer(filterBuf, 0, filterU32);
 
-      const paramsBuf = device.createBuffer({
-        size: 64,
-        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-      });
-      const resByteSize = MAX_RESULTS * 40;
-      const resBuf = device.createBuffer({
-        size: resByteSize,
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
-      });
-      const ctrBuf = device.createBuffer({
-        size: 4,
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
-      });
-      const readCtr = device.createBuffer({
-        size: 4,
-        usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
-      });
-      const readRes = device.createBuffer({
-        size: resByteSize,
-        usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
-      });
-
-      const bindGroup = device.createBindGroup({
-        layout: this.pipeline.getBindGroupLayout(0),
-        entries: [
-          { binding: 0, resource: { buffer: paramsBuf } },
-          { binding: 1, resource: { buffer: this.nielsBuffer } },
-          { binding: 2, resource: { buffer: filterBuf } },
-          { binding: 3, resource: { buffer: resBuf } },
-          { binding: 4, resource: { buffer: ctrBuf } },
-        ],
-      });
+      // Double-buffered ping-pong pipeline slots: GPU executes slot B while CPU maps & checks slot A!
+      const slots = [this._createPipelineSlot(filterBuf), this._createPipelineSlot(filterBuf)];
 
       const seedBytes = new Uint8Array(32);
       crypto.getRandomValues(seedBytes);
@@ -1123,7 +1433,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       paramsArr[14] = MAX_RESULTS;
       paramsArr[15] = KEYS_PER_THREAD;
 
-      const wg = isPrefixRange ? this.workgroups : Math.max(32, Math.floor(this.workgroups / 2));
+      const wg = isPrefixRange ? this.workgroups : Math.max(64, Math.round((this.workgroups * 0.75) / 64) * 64);
       const keysPerDispatch = wg * WORKGROUP_SIZE * KEYS_PER_THREAD;
       const zeroCtr = new Uint32Array([0]);
 
@@ -1132,31 +1442,45 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       let totalChecked = 0;
       this.running = true;
 
+      const advanceOffset = () => {
+        const curLo = offsetLo;
+        const curHi = offsetHi;
+        const nextLo = (offsetLo + keysPerDispatch) >>> 0;
+        if (nextLo < offsetLo) offsetHi = (offsetHi + 1) >>> 0;
+        offsetLo = nextLo;
+        return [curLo, curHi];
+      };
+
+      let inFlightIdx = 0;
+      let inFlightSubmitted = false;
+
       try {
+        // Prime slot 0
+        const [lo0, hi0] = advanceOffset();
+        this._submitSlot(slots[0], paramsArr, lo0, hi0, wg, zeroCtr);
+        inFlightIdx = 0;
+        inFlightSubmitted = true;
+
         while (this.running) {
           const t0 = performance.now();
-          paramsArr[8] = offsetLo >>> 0;
-          paramsArr[9] = offsetHi >>> 0;
-          device.queue.writeBuffer(paramsBuf, 0, paramsArr);
-          device.queue.writeBuffer(ctrBuf, 0, zeroCtr);
+          const curIdx = inFlightIdx;
+          const nextIdx = 1 - curIdx;
 
-          const encoder = device.createCommandEncoder();
-          const pass = encoder.beginComputePass();
-          pass.setPipeline(this.pipeline);
-          pass.setBindGroup(0, bindGroup);
-          pass.dispatchWorkgroups(wg);
-          pass.end();
-          encoder.copyBufferToBuffer(ctrBuf, 0, readCtr, 0, 4);
-          encoder.copyBufferToBuffer(resBuf, 0, readRes, 0, resByteSize);
-          device.queue.submit([encoder.finish()]);
+          // Submit next slot IMMEDIATELY before awaiting curIdx readback -> 0% GPU idle bubble!
+          const [nLo, nHi] = advanceOffset();
+          this._submitSlot(slots[nextIdx], paramsArr, nLo, nHi, wg, zeroCtr);
+          inFlightIdx = nextIdx;
 
-          await readCtr.mapAsync(GPUMapMode.READ);
-          const count = Math.min(MAX_RESULTS, new Uint32Array(readCtr.getMappedRange())[0]);
-          readCtr.unmap();
+          const curSlot = slots[curIdx];
+          await curSlot.readCtr.mapAsync(GPUMapMode.READ);
+          const count = Math.min(MAX_RESULTS, new Uint32Array(curSlot.readCtr.getMappedRange())[0]);
+          curSlot.readCtr.unmap();
+
+          totalChecked += keysPerDispatch;
 
           if (count > 0 && this.running) {
-            await readRes.mapAsync(GPUMapMode.READ);
-            const view = new Uint32Array(readRes.getMappedRange());
+            await curSlot.readRes.mapAsync(GPUMapMode.READ);
+            const view = new Uint32Array(curSlot.readRes.getMappedRange());
             for (let i = 0; i < count; i++) {
               const base = i * 10;
               const sdWords = view.slice(base, base + 8);
@@ -1178,27 +1502,27 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 if (!this.running) break;
               }
             }
-            readRes.unmap();
+            curSlot.readRes.unmap();
           }
 
-          const nextLo = (offsetLo + keysPerDispatch) >>> 0;
-          if (nextLo < offsetLo) offsetHi = (offsetHi + 1) >>> 0;
-          offsetLo = nextLo;
-          totalChecked += keysPerDispatch;
+          if (this.running) {
+            callbacks.onProgress(keysPerDispatch, performance.now() - t0);
+          }
+        }
 
-          const elapsedMs = performance.now() - t0;
-          callbacks.onProgress(keysPerDispatch, elapsedMs);
-
-          // Yield a frame so browser UI stays buttery smooth
-          await new Promise((r) => setTimeout(r, 0));
+        // Cleanly drain the last in-flight slot before destroying buffers
+        if (inFlightSubmitted) {
+          try {
+            await slots[inFlightIdx].readCtr.mapAsync(GPUMapMode.READ);
+            slots[inFlightIdx].readCtr.unmap();
+          } catch (_) {
+            // device may already be lost
+          }
         }
       } finally {
-        paramsBuf.destroy();
+        this._destroyPipelineSlot(slots[0]);
+        this._destroyPipelineSlot(slots[1]);
         filterBuf.destroy();
-        resBuf.destroy();
-        ctrBuf.destroy();
-        readCtr.destroy();
-        readRes.destroy();
       }
     }
 

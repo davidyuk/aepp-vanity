@@ -152,7 +152,7 @@
       // Info card
       infoSummary: 'Как работает ускорение WebGPU, формат ключей æternity и безопасность',
       infoGpuTitle: 'Ускорение через GPU (WebGPU)',
-      infoGpuHtml: 'Встроенный WGSL-шейдер выполняет настоящий <code>SHA-512</code> и умножение точки на кривой <code>Ed25519</code> с предвычисленной таблицей Niels (4-битные окна) и пакетной инверсией Монтгомери прямо на видеокарте. Для поиска по префиксу используется фильтрация по диапазону публичного ключа — без лишнего <code>SHA-256</code> и <code>Base58</code> на GPU. Каждое совпадение с GPU повторно проверяется на CPU перед выводом.',
+      infoGpuHtml: 'Встроенный WGSL-шейдер выполняет настоящий <code>SHA-512</code> и умножение точки на кривой <code>Ed25519</code> с предвычисленной таблицей Niels (8-битные окна — всего 32 сложения), развёрнутым <code>fe_mul</code>/<code>fe_sq</code>, пакетной инверсией Монтгомери и асинхронным конвейером <code>ping-pong</code>. Для префиксов используется бинарный поиск по диапазонам публичного ключа, для суффиксов — быстрый фильтр <code>mod 58²</code>, для словаря — <code>O(1)</code> индекс пар символов. Каждое совпадение с GPU повторно проверяется на CPU.',
       infoFormatTitleHtml: 'Точность формата <code>ak_</code> / <code>sk_</code>',
       infoFormatHtml: 'Генерируются стандартные 32-байтовые Ed25519 seed-ключи с двойным <code>SHA-256</code> checksum и кодированием <code>Base58Check</code>: совместимо с <code>@aeternity/aepp-sdk</code> v14+ и Superhero Wallet. Из алфавита Base58 исключены символы <code>0</code>, <code>O</code>, <code>I</code>, <code>l</code>.',
       infoWhy2TitleHtml: 'Почему <code>ak_2…</code> намного быстрее?',
@@ -370,7 +370,7 @@
       // Info card
       infoSummary: 'How WebGPU acceleration works, æternity key format, and security',
       infoGpuTitle: 'GPU acceleration (WebGPU)',
-      infoGpuHtml: 'The built-in WGSL compute shader runs real <code>SHA-512</code> and <code>Ed25519</code> fixed-base scalar multiplication (4-bit Niels table + Montgomery batch inversion) directly on the GPU. Prefix searches filter by 256-bit public key range without running <code>SHA-256</code> or <code>Base58</code> on the GPU. Every GPU hit is re-verified on CPU before display.',
+      infoGpuHtml: 'The built-in WGSL compute shader runs real <code>SHA-512</code> and <code>Ed25519</code> fixed-base scalar multiplication (8-bit Niels table — just 32 additions, unrolled <code>fe_mul</code>/<code>fe_sq</code>, Montgomery batch inversion, and a double-buffered <code>ping-pong</code> pipeline) on the GPU. Prefixes use binary search over 256-bit pubkey ranges, suffixes use a fast <code>mod 58²</code> pre-filter, and dictionaries use an <code>O(1)</code> 2-char bucket index. Every GPU hit is re-verified on CPU.',
       infoFormatTitleHtml: 'Exact <code>ak_</code> / <code>sk_</code> format',
       infoFormatHtml: 'Generates standard 32-byte Ed25519 seed keys with double <code>SHA-256</code> checksum and <code>Base58Check</code> encoding, compatible with <code>@aeternity/aepp-sdk</code> v14+ and Superhero Wallet. The Base58 alphabet excludes <code>0</code>, <code>O</code>, <code>I</code>, and <code>l</code>.',
       infoWhy2TitleHtml: 'Why is <code>ak_2…</code> so much faster?',

@@ -10,8 +10,40 @@
     CHAR_MAP[code] = i;
   }
 
+  // Case-folded Base58 index tables [0..57] (or 255 if invalid):
+  // - FOLD_CS1: exact Base58 index (case-sensitive)
+  // - FOLD_CS0: case-insensitive canonical index in [0..57] where:
+  //     A-Z (except L, I, O) fold to a-z
+  //     'L' (76) and 'l' (108) both fold to 'L' (index 19)
+  //     'I' (73) and 'i' (105) both fold to 'i' (index 41)
+  //     'O' (79) and 'o' (111) both fold to 'o' (index 46)
+  const FOLD_CS1 = new Uint8Array(128).fill(255);
+  const FOLD_CS0 = new Uint8Array(128).fill(255);
+  for (let c = 0; c < 128; c++) {
+    if (CHAR_MAP[c] !== -1) {
+      FOLD_CS1[c] = CHAR_MAP[c];
+    }
+    let ch = String.fromCharCode(c);
+    const lo = ch.toLowerCase();
+    const hi = ch.toUpperCase();
+    if (CHAR_MAP[lo.charCodeAt(0)] !== -1) {
+      FOLD_CS0[c] = CHAR_MAP[lo.charCodeAt(0)];
+    } else if (CHAR_MAP[hi.charCodeAt(0)] !== -1) {
+      FOLD_CS0[c] = CHAR_MAP[hi.charCodeAt(0)];
+    }
+  }
+
+  // Precomputed radix-58^4 (11,316,496) digit decomposition tables for fast Base58 encoding
+  const RADIX_58_4 = 11316496; // 58^4
+  const RADIX_58_2 = 3364;     // 58^2
+  const DIV58_TABLE = new Uint8Array(3364);
+  const REM58_TABLE = new Uint8Array(3364);
+  for (let i = 0; i < 3364; i++) {
+    DIV58_TABLE[i] = (i / 58) | 0;
+    REM58_TABLE[i] = i % 58;
+  }
+
   const TWO_POW_288 = 1n << 288n;
-  const TWO_POW_32 = 1n << 32n;
   const POW58 = new Array(52);
   POW58[0] = 1n;
   for (let i = 1; i < POW58.length; i++) {
@@ -55,19 +87,12 @@
       } else if (ch === 'I') {
         out += '1';
       } else if (ch === 'O') {
-        // No close valid char in Base58 (0 and o/O are all missing)
+        out += 'o';
       }
     }
     return out;
   }
 
-  /**
-   * Expand a string into case-variants containing only valid Base58 chars.
-   * For example, 'lod' -> ['Lod']? Wait: 'o' is invalid in Base58!
-   * 'cat' (case-insensitive) -> 8 variants ('cat','Cat','cAt','CAt',...).
-   * 'al' (case-insensitive) -> only 'aL' and 'AL' (because 'l' is invalid, 'L' is valid!).
-   * 'hi' (case-insensitive) -> only 'hi' and 'Hi' (because 'I' is invalid, 'i' is valid!).
-   */
   function getValidCharCases(ch, caseSensitive) {
     if (!caseSensitive) {
       const lo = ch.toLowerCase();
@@ -90,16 +115,22 @@
   }
 
   /**
-   * Fast Base58 encoder for arbitrary Uint8Array.
+   * General Base58 encoder for arbitrary Uint8Array.
    */
   function encodeBase58(bytes) {
     if (bytes.length === 0) return '';
+    if (bytes.length === 36) {
+      const tmp = new Uint8Array(56);
+      const len = encodeBase58_36Fast(bytes, tmp);
+      let s = '';
+      for (let i = 0; i < len; i++) s += String.fromCharCode(tmp[i]);
+      return s;
+    }
     let zeros = 0;
     while (zeros < bytes.length && bytes[zeros] === 0) {
       zeros++;
     }
 
-    // Worst-case length: ceil(len * 138 / 100) + 1
     const size = (((bytes.length - zeros) * 138) / 100 + 1) | 0;
     const b58 = new Uint8Array(size);
     let length = 0;
@@ -126,11 +157,108 @@
     return out;
   }
 
+  // Reusable scratch buffer for 36-byte fast radix-58^4 encoder (13 limbs * 4 digits = 52 digits max)
+  const _limbs58_4 = new Uint32Array(13);
+
+  /**
+   * Ultra-fast zero-allocation Base58 encoder specialized for 36-byte payloads
+   * (32-byte key + 4-byte checksum). Processes 3 bytes (24 bits) at a time in
+   * radix 58^4 = 11,316,496 using exact IEEE-754 Float64 arithmetic
+   * (max carry = 11,316,496 * 2^24 = 1.898e14 << 2^53 = 9.007e15).
+   * ~8-10x fewer divisions than standard byte-by-byte Base58!
+   */
+  function encodeBase58_36Fast(bytes36, outCodes) {
+    let zeros = 0;
+    while (zeros < 36 && bytes36[zeros] === 0) zeros++;
+
+    for (let i = 0; i < 13; i++) _limbs58_4[i] = 0;
+    let length = 0;
+    let p = zeros;
+    const remBytes = 36 - p;
+    const lead = remBytes % 3;
+
+    if (lead === 1) {
+      let carry = bytes36[p++];
+      let i = 0;
+      for (let j = 12; (carry !== 0 || i < length) && j >= 0; j--, i++) {
+        carry += 256 * _limbs58_4[j];
+        const rem = carry % RADIX_58_4;
+        _limbs58_4[j] = rem;
+        carry = (carry - rem) / RADIX_58_4;
+      }
+      length = i;
+    } else if (lead === 2) {
+      let carry = (bytes36[p] << 8) | bytes36[p + 1];
+      p += 2;
+      let i = 0;
+      for (let j = 12; (carry !== 0 || i < length) && j >= 0; j--, i++) {
+        carry += 65536 * _limbs58_4[j];
+        const rem = carry % RADIX_58_4;
+        _limbs58_4[j] = rem;
+        carry = (carry - rem) / RADIX_58_4;
+      }
+      length = i;
+    }
+
+    for (; p < 36; p += 3) {
+      let carry = ((bytes36[p] << 16) | (bytes36[p + 1] << 8) | bytes36[p + 2]) >>> 0;
+      let i = 0;
+      for (let j = 12; (carry !== 0 || i < length) && j >= 0; j--, i++) {
+        carry += 16777216 * _limbs58_4[j];
+        const rem = carry % RADIX_58_4;
+        _limbs58_4[j] = rem;
+        carry = (carry - rem) / RADIX_58_4;
+      }
+      length = i;
+    }
+
+    let start = 13 - length;
+    while (start < 13 && _limbs58_4[start] === 0) start++;
+
+    let outIdx = 0;
+    for (let i = 0; i < zeros; i++) outCodes[outIdx++] = 49; // '1'
+
+    if (start < 13) {
+      // Unpack first non-zero base-58^4 limb skipping leading zero base-58 digits
+      const first = _limbs58_4[start++];
+      const hi2 = (first / RADIX_58_2) | 0;
+      const lo2 = first - hi2 * RADIX_58_2;
+      if (hi2 !== 0) {
+        const d0 = DIV58_TABLE[hi2];
+        const d1 = REM58_TABLE[hi2];
+        if (d0 !== 0) outCodes[outIdx++] = ALPHABET_CODES[d0];
+        outCodes[outIdx++] = ALPHABET_CODES[d1];
+        outCodes[outIdx++] = ALPHABET_CODES[DIV58_TABLE[lo2]];
+        outCodes[outIdx++] = ALPHABET_CODES[REM58_TABLE[lo2]];
+      } else {
+        const d2 = DIV58_TABLE[lo2];
+        const d3 = REM58_TABLE[lo2];
+        if (d2 !== 0) outCodes[outIdx++] = ALPHABET_CODES[d2];
+        outCodes[outIdx++] = ALPHABET_CODES[d3];
+      }
+
+      // Unpack remaining full 4-digit limbs via table lookups (zero divisions!)
+      for (let i = start; i < 13; i++) {
+        const v = _limbs58_4[i];
+        const h2 = (v / RADIX_58_2) | 0;
+        const l2 = v - h2 * RADIX_58_2;
+        outCodes[outIdx++] = ALPHABET_CODES[DIV58_TABLE[h2]];
+        outCodes[outIdx++] = ALPHABET_CODES[REM58_TABLE[h2]];
+        outCodes[outIdx++] = ALPHABET_CODES[DIV58_TABLE[l2]];
+        outCodes[outIdx++] = ALPHABET_CODES[REM58_TABLE[l2]];
+      }
+    }
+    return outIdx;
+  }
+
   /**
    * Encode bytes into Base58 into a reusable Uint8Array buffer (ASCII codes),
-   * returning the written length. Zero allocations in hot loops.
+   * returning the written length. Uses the fast 36-byte path when len === 36.
    */
   function encodeBase58Into(bytes, outCodes, scratch) {
+    if (bytes.length === 36) {
+      return encodeBase58_36Fast(bytes, outCodes);
+    }
     const len = bytes.length;
     let zeros = 0;
     while (zeros < len && bytes[zeros] === 0) zeros++;
@@ -157,6 +285,55 @@
     for (let i = 0; i < zeros; i++) outCodes[outIdx++] = 49; // '1'
     for (let i = start; i < size; i++) outCodes[outIdx++] = ALPHABET_CODES[scratch[i]];
     return outIdx;
+  }
+
+  /**
+   * Compute (288-bit big-endian integer bytes36) mod 3364 (= 58^2) in 9 steps!
+   * Note: 2^32 % 3364 === 480. Since 3363 * 480 + 2^32 < 2^33 << 2^53,
+   * `(rem * 480 + word) % 3364` is 100% exact in IEEE-754 Float64!
+   */
+  function mod3364_36(bytes36) {
+    let rem = 0;
+    for (let i = 0; i < 36; i += 4) {
+      const w = ((bytes36[i] << 24) | (bytes36[i + 1] << 16) | (bytes36[i + 2] << 8) | bytes36[i + 3]) >>> 0;
+      rem = (rem * 480 + w) % 3364;
+    }
+    return rem;
+  }
+
+  /**
+   * Build a 3,364-bit (106 x u32) exact bitmask of valid `(payload mod 58^2)` values
+   * for an array of suffix strings. Any 36-byte payload whose `mod3364_36` bit is 0
+   * is GUARANTEED not to end with any of the target suffixes!
+   */
+  function buildSuffixMod3364Mask(suffixes, caseSensitive) {
+    const mask = new Uint32Array(106);
+    for (let s = 0; s < suffixes.length; s++) {
+      const suf = suffixes[s];
+      if (!suf) continue;
+      if (suf.length === 1) {
+        const lastChoices = getValidCharCases(suf[0], caseSensitive);
+        for (let c = 0; c < lastChoices.length; c++) {
+          const d1 = CHAR_MAP[lastChoices[c].charCodeAt(0)];
+          for (let d0 = 0; d0 < 58; d0++) {
+            const bit = d0 * 58 + d1;
+            mask[bit >>> 5] |= 1 << (bit & 31);
+          }
+        }
+      } else {
+        const ch0Choices = getValidCharCases(suf[suf.length - 2], caseSensitive);
+        const ch1Choices = getValidCharCases(suf[suf.length - 1], caseSensitive);
+        for (let i = 0; i < ch0Choices.length; i++) {
+          const d0 = CHAR_MAP[ch0Choices[i].charCodeAt(0)];
+          for (let j = 0; j < ch1Choices.length; j++) {
+            const d1 = CHAR_MAP[ch1Choices[j].charCodeAt(0)];
+            const bit = d0 * 58 + d1;
+            mask[bit >>> 5] |= 1 << (bit & 31);
+          }
+        }
+      }
+    }
+    return mask;
   }
 
   function decodeBase58(str) {
@@ -226,9 +403,6 @@
     return { prefix, payload };
   }
 
-  /**
-   * Convert a 256-bit BigInt to 32-byte big-endian Uint8Array.
-   */
   function bigIntToBytes32(n) {
     const out = new Uint8Array(32);
     let v = n;
@@ -239,9 +413,6 @@
     return out;
   }
 
-  /**
-   * Merge overlapping or adjacent BigInt intervals [lo, hi] (inclusive).
-   */
   function mergeIntervals(intervals) {
     if (intervals.length <= 1) return intervals;
     intervals.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
@@ -258,12 +429,6 @@
     return merged;
   }
 
-  /**
-   * Compute EXACT 288-bit integer intervals [lo, hi] (inclusive) of the 36-byte
-   * (pubkey32 || checksum4) payload whose Base58 string starts with `prefix`.
-   *
-   * Also handles leading '1's (which encode leading 0x00 bytes).
-   */
   function prefixToValueIntervals(prefix) {
     if (!prefix) {
       return [[0n, TWO_POW_288 - 1n]];
@@ -281,24 +446,19 @@
     const intervals = [];
 
     if (leadingOnes > 0) {
-      // Exact leading zeros = leadingOnes bytes (each byte = 0x00)
       const maxBytes = 36 - leadingOnes;
       if (maxBytes < 0) return [];
       const domainMax = (1n << BigInt(maxBytes * 8)) - 1n;
 
       if (rest.length === 0) {
-        // Any string starting with at least `leadingOnes` '1's
-        // corresponds to value <= domainMax
         intervals.push([0n, domainMax]);
       } else {
-        // Next byte MUST be non-zero, so exact length of rest-encoded number is in [1, maxDigits]
         let pVal = 0n;
         for (let i = 0; i < rest.length; i++) {
           pVal = pVal * 58n + BigInt(CHAR_MAP[rest.charCodeAt(i)]);
         }
         const minNonZeroByte = 1n << BigInt((maxBytes - 1) * 8);
         const k = rest.length;
-        // Total digits L of base58(rest-part)
         for (let L = k; L <= 50; L++) {
           const shift = L - k;
           const mult = POW58[shift];
@@ -318,7 +478,6 @@
       return mergeIntervals(intervals);
     }
 
-    // No leading '1': first byte of 36-byte payload MUST be >= 0x01 (value >= 2^280)
     const minVal = 1n << 280n;
     const maxVal = TWO_POW_288 - 1n;
 
@@ -328,8 +487,6 @@
     }
     const k = prefix.length;
 
-    // A number in [2^280, 2^288-1] has Base58 length either 48, 49, or 50.
-    // Compute exact bounds for all lengths L >= k up to 50.
     for (let L = Math.max(k, 48); L <= 50; L++) {
       const shift = L - k;
       const mult = POW58[shift];
@@ -349,10 +506,6 @@
     return mergeIntervals(intervals);
   }
 
-  /**
-   * Exact probability that a uniformly random 36-byte payload encodes to a
-   * Base58 string starting with `prefix`.
-   */
   function exactPrefixProbability(prefix) {
     const intervals = prefixToValueIntervals(prefix);
     if (intervals.length === 0) return 0;
@@ -360,35 +513,24 @@
     for (let i = 0; i < intervals.length; i++) {
       count += intervals[i][1] - intervals[i][0] + 1n;
     }
-    // High-precision float division via scaling
     const SCALE = 10n ** 18n;
     const scaled = (count * SCALE) / TWO_POW_288;
     if (scaled > 0n) {
       return Number(scaled) / 1e18;
     }
-    // Extremely rare prefix: fallback to floating-point exponent scaling
     const SCALE2 = 10n ** 40n;
     const scaled2 = (count * SCALE2) / TWO_POW_288;
     if (scaled2 > 0n) {
       return Number(scaled2) / 1e40;
     }
-    // Ultimate fallback using string length for ultra-long prefixes
     return Number(count) / Math.pow(2, 288);
   }
 
-  /**
-   * Exact probability that a uniformly random 36-byte payload encodes to a
-   * Base58 string matching `prefix` with optional `skipFirst` leading chars ignored.
-   * For skipFirst === 1 (e.g. `ak_?word`), sums over all 58 possible first chars.
-   */
   function exactPrefixProbabilityWithWildcard(prefix, skipFirst) {
     if (!skipFirst || skipFirst <= 0) {
       return exactPrefixProbability(prefix);
     }
     if (skipFirst === 1) {
-      let total = 0;
-      // Only '1', '2'..'z' are possible first chars; exact sum is fast (58 calls)
-      // Optimization: only first chars '1'..'z' in len 48-50 matter
       let sumCount = 0n;
       for (let i = 0; i < 58; i++) {
         const ivs = prefixToValueIntervals(ALPHABET[i] + prefix);
@@ -401,26 +543,24 @@
       if (scaled > 0n) return Number(scaled) / 1e18;
       return Number(sumCount) / Math.pow(2, 288);
     }
-    // For larger wildcard offsets, characters are effectively uniform 1/58 each
     return Math.pow(1 / 58, prefix.length);
   }
 
-  /**
-   * Convert exact 288-bit value intervals into conservative 32-byte pubkey
-   * intervals [lo32, hi32] for ultra-fast pre-filtering (NO SHA-256 / NO Base58!).
-   * Every pubkey whose checksummed Base58 matches will fall inside one of these ranges.
-   */
   function prefixToPubkeyRanges(prefix) {
     const valIntervals = prefixToValueIntervals(prefix);
     if (valIntervals.length === 0) return [];
     const pubIntervals = valIntervals.map(([lo, hi]) => [lo >> 32n, hi >> 32n]);
     const merged = mergeIntervals(pubIntervals);
-    return merged.map(([lo, hi]) => ({
-      lo: bigIntToBytes32(lo),
-      hi: bigIntToBytes32(hi),
-      loWords: bytes32ToU32BE(bigIntToBytes32(lo)),
-      hiWords: bytes32ToU32BE(bigIntToBytes32(hi)),
-    }));
+    return merged.map(([lo, hi]) => {
+      const loB = bigIntToBytes32(lo);
+      const hiB = bigIntToBytes32(hi);
+      return {
+        lo: loB,
+        hi: hiB,
+        loWords: bytes32ToU32BE(loB),
+        hiWords: bytes32ToU32BE(hiB),
+      };
+    });
   }
 
   function bytes32ToU32BE(b) {
@@ -431,13 +571,18 @@
     return w;
   }
 
-  /**
-   * Compare two 32-byte arrays lexicographically (unsigned).
-   * Returns -1 if a < b, 0 if a == b, 1 if a > b.
-   */
   function cmpBytes32(a, b) {
     for (let i = 0; i < 32; i++) {
       if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
+    }
+    return 0;
+  }
+
+  function cmpOffsetBytes32(buf, off, target32) {
+    for (let i = 0; i < 32; i++) {
+      const a = buf[off + i];
+      const b = target32[i];
+      if (a !== b) return a < b ? -1 : 1;
     }
     return 0;
   }
@@ -447,8 +592,25 @@
   }
 
   /**
-   * Build merged pubkey filter ranges from an array of Base58 prefix strings.
+   * O(log N) binary search over sorted, merged, disjoint 32-byte pubkey ranges!
    */
+  function pubkeyInSortedRanges(pubBuf, off, ranges) {
+    let left = 0;
+    let right = ranges.length - 1;
+    while (left <= right) {
+      const mid = (left + right) >>> 1;
+      const r = ranges[mid];
+      if (cmpOffsetBytes32(pubBuf, off, r.lo) < 0) {
+        right = mid - 1;
+      } else if (cmpOffsetBytes32(pubBuf, off, r.hi) > 0) {
+        left = mid + 1;
+      } else {
+        return true;
+      }
+    }
+    return false;
+  }
+
   function buildMergedPubkeyRanges(prefixes) {
     const all = [];
     for (let i = 0; i < prefixes.length; i++) {
@@ -475,6 +637,8 @@
     ALPHABET,
     ALPHABET_CODES,
     CHAR_MAP,
+    FOLD_CS0,
+    FOLD_CS1,
     INVALID_REPLACEMENTS,
     isValidBase58Char,
     findInvalidBase58Chars,
@@ -483,6 +647,9 @@
     canMatchInBase58,
     encodeBase58,
     encodeBase58Into,
+    encodeBase58_36Fast,
+    mod3364_36,
+    buildSuffixMod3364Mask,
     decodeBase58,
     encodeBase58Check,
     decodeBase58Check,
@@ -492,6 +659,7 @@
     prefixToPubkeyRanges,
     buildMergedPubkeyRanges,
     pubkeyInRange,
+    pubkeyInSortedRanges,
     cmpBytes32,
     bigIntToBytes32,
     bytes32ToU32BE,

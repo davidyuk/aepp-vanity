@@ -798,8 +798,40 @@
   }
 
   /**
-   * Compile a config into a fast CPU matcher returning `{ matched: string, start: number, end: number } | null`
-   * plus optional `pubkeyRanges` for ultra-fast pre-filtering (skips SHA-256 + Base58!).
+   * Build fast O(1) 2-character Base58 bucket index + 3,364-bit pair bitmap for
+   * large word lists (e.g. 1,100+ dictionary words).
+   * Eliminates O(N) linear scanning and slow giant alternation RegExps!
+   */
+  function buildTwoCharWordIndex(entries, dictPosition, caseSensitive) {
+    const foldTable = caseSensitive ? B58.FOLD_CS1 : B58.FOLD_CS0;
+    const buckets = new Array(3364);
+    const pairBitmap = new Uint32Array(106); // 3,364 bits
+    const shortEntries = []; // words of length 1 (if any)
+
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i];
+      const raw = e.raw;
+      if (raw.length < 2) {
+        shortEntries.push(e);
+        continue;
+      }
+      const c0 = dictPosition === 'suffix' ? raw.charCodeAt(raw.length - 2) : raw.charCodeAt(0);
+      const c1 = dictPosition === 'suffix' ? raw.charCodeAt(raw.length - 1) : raw.charCodeAt(1);
+      const i0 = c0 < 128 ? foldTable[c0] : 255;
+      const i1 = c1 < 128 ? foldTable[c1] : 255;
+      if (i0 === 255 || i1 === 255) continue;
+      const key = i0 * 58 + i1;
+      if (!buckets[key]) buckets[key] = [];
+      buckets[key].push(e);
+      pairBitmap[key >>> 5] |= 1 << (key & 31);
+    }
+    return { foldTable, buckets, pairBitmap, shortEntries };
+  }
+
+  /**
+   * Compile a config into a fast CPU matcher returning `{ label, highlights } | null`
+   * plus optional `pubkeyRanges` (for O(log N) binary search pre-filtering without SHA-256/Base58!)
+   * and optional `suffixModMask` (for 9-step mod-3364 pre-filtering before Base58 encoding!).
    */
   function compileMatcher(config) {
     const mode = config.mode || 'parts';
@@ -814,11 +846,16 @@
       const sCmp = caseSensitive ? suffix : suffix.toLowerCase();
 
       let pubkeyRanges = null;
-      if (prefix && !contains && !suffix) {
+      if (prefix) {
         const exp = expandCaseVariants(prefix, caseSensitive, 512);
         if (!exp.overflow && exp.variants && exp.variants.length > 0) {
           pubkeyRanges = B58.buildMergedPubkeyRanges(exp.variants);
         }
+      }
+
+      let suffixModMask = null;
+      if (suffix && !pubkeyRanges) {
+        suffixModMask = B58.buildSuffixMod3364Mask([suffix], caseSensitive);
       }
 
       const match = (body) => {
@@ -844,7 +881,12 @@
         };
       };
 
-      return { match, pubkeyRanges, prefixOnly: Boolean(prefix && !contains && !suffix) };
+      return {
+        match,
+        pubkeyRanges,
+        suffixModMask,
+        prefixOnly: Boolean(prefix && !contains && !suffix),
+      };
     }
 
     if (mode === 'dictionary') {
@@ -856,19 +898,10 @@
           raw: w,
           cmp: caseSensitive ? w : w.toLowerCase(),
         }))
-        .sort((a, b) => b.raw.length - a.raw.length); // longest match wins for highlighting
+        .sort((a, b) => b.raw.length - a.raw.length);
 
-      // Build fast prefix-bucket lookup map by first 1-2 chars
-      const bucketMap = new Map();
-      if (dictPosition === 'prefix' || dictPosition === 'prefix1' || dictPosition === 'suffix') {
-        for (const entry of words) {
-          const key = dictPosition === 'suffix'
-            ? entry.cmp.charAt(entry.cmp.length - 1)
-            : entry.cmp.charAt(0);
-          if (!bucketMap.has(key)) bucketMap.set(key, []);
-          bucketMap.get(key).push(entry);
-        }
-      }
+      const wordIdx = buildTwoCharWordIndex(words, dictPosition, caseSensitive);
+      const { foldTable, buckets, pairBitmap, shortEntries } = wordIdx;
 
       let pubkeyRanges = null;
       if (dictPosition === 'prefix') {
@@ -881,7 +914,7 @@
             break;
           }
           for (let i = 0; i < exp.variants.length; i++) allVariants.push(exp.variants[i]);
-          if (allVariants.length > 2048) {
+          if (allVariants.length > 4096) {
             overflow = true;
             break;
           }
@@ -891,71 +924,114 @@
         }
       }
 
-      // Build Aho-like / RegExp fast matcher for 'contains'
-      let containsRe = null;
-      if (dictPosition === 'contains' && words.length > 0) {
-        const alt = words.map((w) => escapeRegex(w.raw)).join('|');
-        containsRe = new RegExp(alt, caseSensitive ? '' : 'i');
+      let suffixModMask = null;
+      if (dictPosition === 'suffix') {
+        suffixModMask = B58.buildSuffixMod3364Mask(
+          words.map((w) => w.raw),
+          caseSensitive
+        );
       }
 
       const match = (body) => {
+        const bLen = body.length;
         const hay = caseSensitive ? body : body.toLowerCase();
-        if (dictPosition === 'prefix') {
-          const bucket = bucketMap.get(hay.charAt(0));
-          if (!bucket) return null;
-          for (let i = 0; i < bucket.length; i++) {
-            const e = bucket[i];
-            if (hay.startsWith(e.cmp)) {
+
+        if (dictPosition === 'prefix' || dictPosition === 'prefix1') {
+          const pos = dictPosition === 'prefix1' ? 1 : 0;
+          if (bLen >= pos + 2) {
+            const key = foldTable[body.charCodeAt(pos)] * 58 + foldTable[body.charCodeAt(pos + 1)];
+            const bucket = buckets[key];
+            if (bucket) {
+              for (let i = 0; i < bucket.length; i++) {
+                const e = bucket[i];
+                if (hay.startsWith(e.cmp, pos)) {
+                  return {
+                    label: e.raw,
+                    highlights: [{ start: pos, end: pos + e.raw.length, label: e.raw }],
+                  };
+                }
+              }
+            }
+          }
+          for (let i = 0; i < shortEntries.length; i++) {
+            const e = shortEntries[i];
+            if (hay.startsWith(e.cmp, pos)) {
               return {
                 label: e.raw,
-                highlights: [{ start: 0, end: e.raw.length, label: e.raw }],
+                highlights: [{ start: pos, end: pos + e.raw.length, label: e.raw }],
               };
             }
           }
           return null;
         }
-        if (dictPosition === 'prefix1') {
-          if (hay.length < 2) return null;
-          const bucket = bucketMap.get(hay.charAt(1));
-          if (!bucket) return null;
-          for (let i = 0; i < bucket.length; i++) {
-            const e = bucket[i];
-            if (hay.startsWith(e.cmp, 1)) {
-              return {
-                label: e.raw,
-                highlights: [{ start: 1, end: 1 + e.raw.length, label: e.raw }],
-              };
-            }
-          }
-          return null;
-        }
+
         if (dictPosition === 'suffix') {
-          const bucket = bucketMap.get(hay.charAt(hay.length - 1));
-          if (!bucket) return null;
-          for (let i = 0; i < bucket.length; i++) {
-            const e = bucket[i];
+          if (bLen >= 2) {
+            const key = foldTable[body.charCodeAt(bLen - 2)] * 58 + foldTable[body.charCodeAt(bLen - 1)];
+            const bucket = buckets[key];
+            if (bucket) {
+              for (let i = 0; i < bucket.length; i++) {
+                const e = bucket[i];
+                if (hay.endsWith(e.cmp)) {
+                  return {
+                    label: e.raw,
+                    highlights: [{ start: bLen - e.raw.length, end: bLen, label: e.raw }],
+                  };
+                }
+              }
+            }
+          }
+          for (let i = 0; i < shortEntries.length; i++) {
+            const e = shortEntries[i];
             if (hay.endsWith(e.cmp)) {
               return {
                 label: e.raw,
-                highlights: [{ start: body.length - e.raw.length, end: body.length, label: e.raw }],
+                highlights: [{ start: bLen - e.raw.length, end: bLen, label: e.raw }],
               };
             }
           }
           return null;
         }
-        if (containsRe) {
-          const m = containsRe.exec(body);
-          if (m) {
+
+        if (bLen >= 2) {
+          let prevIdx = foldTable[body.charCodeAt(0)];
+          for (let pos = 0; pos < bLen - 1; pos++) {
+            const nextIdx = foldTable[body.charCodeAt(pos + 1)];
+            const key = prevIdx * 58 + nextIdx;
+            prevIdx = nextIdx;
+            if (((pairBitmap[key >>> 5] >>> (key & 31)) & 1) === 0) continue;
+            const bucket = buckets[key];
+            if (!bucket) continue;
+            for (let i = 0; i < bucket.length; i++) {
+              const e = bucket[i];
+              if (hay.startsWith(e.cmp, pos)) {
+                return {
+                  label: e.raw,
+                  highlights: [{ start: pos, end: pos + e.raw.length, label: e.raw }],
+                };
+              }
+            }
+          }
+        }
+        for (let i = 0; i < shortEntries.length; i++) {
+          const e = shortEntries[i];
+          const idx = hay.indexOf(e.cmp);
+          if (idx !== -1) {
             return {
-              label: m[0],
-              highlights: [{ start: m.index, end: m.index + m[0].length, label: m[0] }],
+              label: e.raw,
+              highlights: [{ start: idx, end: idx + e.raw.length, label: e.raw }],
             };
           }
         }
         return null;
       };
 
-      return { match, pubkeyRanges, prefixOnly: dictPosition === 'prefix' };
+      return {
+        match,
+        pubkeyRanges,
+        suffixModMask,
+        prefixOnly: dictPosition === 'prefix',
+      };
     }
 
     if (mode === 'mask') {
@@ -973,27 +1049,31 @@
       const re = new RegExp(reStr, caseSensitive ? '' : 'i');
 
       let pubkeyRanges = null;
-      const pureMatch = mask.match(/^([^*?#@]+)\*?$/);
-      if (pureMatch) {
-        const exp = expandCaseVariants(pureMatch[1], caseSensitive, 512);
+      const leadAnchor = mask.match(/^([^*?#@]+)/);
+      if (leadAnchor) {
+        const exp = expandCaseVariants(leadAnchor[1], caseSensitive, 512);
         if (!exp.overflow && exp.variants && exp.variants.length > 0) {
           pubkeyRanges = B58.buildMergedPubkeyRanges(exp.variants);
         }
       }
 
+      let suffixModMask = null;
+      const trailAnchor = mask.match(/([^*?#@]+)$/);
+      if (trailAnchor && !pubkeyRanges) {
+        suffixModMask = B58.buildSuffixMod3364Mask([trailAnchor[1]], caseSensitive);
+      }
+
+      const pureMatch = mask.match(/^([^*?#@]+)\*?$/);
       const match = (body) => {
         if (!re.test(body)) return null;
-        // Highlight non-wildcard literal anchors
         const highlights = [];
-        const lead = mask.match(/^([^*?#@]+)/);
-        if (lead) highlights.push({ start: 0, end: lead[1].length, label: lead[1] });
-        const trail = mask.match(/([^*?#@]+)$/);
-        if (trail && (!lead || trail[1] !== mask)) {
-          highlights.push({ start: body.length - trail[1].length, end: body.length, label: trail[1] });
+        if (leadAnchor) highlights.push({ start: 0, end: leadAnchor[1].length, label: leadAnchor[1] });
+        if (trailAnchor && (!leadAnchor || trailAnchor[1] !== mask)) {
+          highlights.push({ start: body.length - trailAnchor[1].length, end: body.length, label: trailAnchor[1] });
         }
         return { label: mask, highlights };
       };
-      return { match, pubkeyRanges, prefixOnly: Boolean(pureMatch) };
+      return { match, pubkeyRanges, suffixModMask, prefixOnly: Boolean(pureMatch) };
     }
 
     if (mode === 'regex') {
@@ -1006,22 +1086,28 @@
           highlights: m[0] ? [{ start: m.index, end: m.index + m[0].length, label: m[0] }] : [],
         };
       };
-      return { match, pubkeyRanges: null, prefixOnly: false };
+      return { match, pubkeyRanges: null, suffixModMask: null, prefixOnly: false };
     }
 
-    return { match: () => null, pubkeyRanges: null, prefixOnly: false };
+    return { match: () => null, pubkeyRanges: null, suffixModMask: null, prefixOnly: false };
   }
 
   /**
-   * Build compact GPU filter descriptor for WebGPU WGSL shader.
+   * Build compact GPU filter descriptor for WebGPU WGSL shader:
+   * - strategy 'prefix_range': sorted disjoint 256-bit pubkey intervals (binary-searched on GPU!)
+   * - strategy 'full_b58': includes optional 3,364-bit suffix-mod-58^2 pre-filter AND O(1) 2-char bucket index!
    */
   function buildGpuFilterSpec(config) {
     const mode = config.mode || 'parts';
     const caseSensitive = Boolean(config.caseSensitive);
 
-    // Strategy 1: prefix_range (NO SHA-256 / NO Base58 on GPU!)
     const compiled = compileMatcher(config);
-    if (compiled.pubkeyRanges && compiled.pubkeyRanges.length > 0 && compiled.pubkeyRanges.length <= 2048) {
+    if (
+      compiled.prefixOnly &&
+      compiled.pubkeyRanges &&
+      compiled.pubkeyRanges.length > 0 &&
+      compiled.pubkeyRanges.length <= 4096
+    ) {
       const ranges = compiled.pubkeyRanges;
       const flat = new Uint32Array(ranges.length * 16);
       for (let i = 0; i < ranges.length; i++) {
@@ -1035,22 +1121,23 @@
       };
     }
 
-    // Strategy 2: full_b58 (GPU computes double SHA-256 + Base58 50-byte string and tests patterns!)
     if (mode === 'parts' || mode === 'dictionary') {
-      const patterns = [];
-      // Pattern encoding: { pos: 0=prefix, 1=prefix1, 2=suffix, 3=contains, str, caseSensitive }
       if (mode === 'parts') {
         const pre = (config.prefix || '').trim();
         const mid = (config.contains || '').trim();
         const suf = (config.suffix || '').trim();
-        // GPU does AND matching for 'parts' mode
+        const patterns = [];
         if (pre) patterns.push({ op: 0, text: pre });
         if (mid) patterns.push({ op: 3, text: mid });
         if (suf) patterns.push({ op: 2, text: suf });
+        const suffixModMask = suf ? B58.buildSuffixMod3364Mask([suf], caseSensitive) : null;
         return {
           strategy: 'full_b58',
           matchAll: true,
           caseSensitive,
+          useBucketIndex: false,
+          dictOp: 0,
+          suffixModMask,
           patterns,
         };
       } else {
@@ -1058,13 +1145,17 @@
         const opMap = { prefix: 0, prefix1: 1, suffix: 2, contains: 3 };
         const op = opMap[pos] !== undefined ? opMap[pos] : 1;
         const words = (config.words || []).filter((w) => B58.canMatchInBase58(w, caseSensitive));
-        // Cap pattern list for GPU buffer sanity (huge lists still easily fit in a few KB)
-        if (words.length > 0 && words.length <= 2048) {
-          for (const w of words) patterns.push({ op, text: w });
+        if (words.length > 0 && words.length <= 4096) {
+          const allLenGe2 = words.every((w) => w.length >= 2);
+          const suffixModMask = pos === 'suffix' ? B58.buildSuffixMod3364Mask(words, caseSensitive) : null;
+          const patterns = words.map((w) => ({ op, text: w }));
           return {
             strategy: 'full_b58',
             matchAll: false,
             caseSensitive,
+            useBucketIndex: allLenGe2,
+            dictOp: op,
+            suffixModMask,
             patterns,
           };
         }
