@@ -993,35 +993,52 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       // Unmatchable range [0..0] so we measure raw throughput without result overhead
       const dummyRange = new Uint32Array(16);
 
-      // Warmup
+      // Multi-stage warmup to compile shader fully and ramp GPU clock out of idle
       await this._runSingleDispatch(seedWords, 0, 0, 0, 1, 0, 0, dummyRange, 64);
+      await this._runSingleDispatch(seedWords, 10000, 0, 0, 1, 0, 0, dummyRange, 128);
 
-      // Tune workgroups to aim for ~50-100ms per dispatch for responsive UI
-      let wg = 128;
-      let t0 = performance.now();
-      await this._runSingleDispatch(seedWords, 10000, 0, 0, 1, 0, 0, dummyRange, wg);
-      let dt = performance.now() - t0;
-      if (dt < 25) {
-        wg = Math.min(2048, Math.max(128, Math.round((wg * 60) / Math.max(5, dt))));
-      } else if (dt > 200) {
-        wg = Math.max(32, Math.round((wg * 80) / dt));
+      // Tune workgroups to aim for ~60-120ms per dispatch (good throughput & smooth UI)
+      let wg = 256;
+      const tuneT0 = performance.now();
+      await this._runSingleDispatch(seedWords, 40000, 0, 0, 1, 0, 0, dummyRange, wg);
+      const tuneDt = performance.now() - tuneT0;
+      if (tuneDt < 50) {
+        wg = Math.min(2048, Math.max(128, Math.round((wg * 85) / Math.max(8, tuneDt))));
+      } else if (tuneDt > 180) {
+        wg = Math.max(64, Math.round((wg * 90) / tuneDt));
       }
+      // Round to multiple of 32 for clean GPU scheduling
+      wg = Math.max(32, Math.round(wg / 32) * 32);
       this.workgroups = wg;
 
-      // Measure prefix_range throughput
-      t0 = performance.now();
-      await this._runSingleDispatch(seedWords, 500000, 0, 0, 1, 0, 0, dummyRange, wg);
-      dt = (performance.now() - t0) / 1000;
-      const keysPerDispatch = wg * WORKGROUP_SIZE * KEYS_PER_THREAD;
-      const ratePrefix = keysPerDispatch / Math.max(0.005, dt);
+      // Extra warmup at tuned workgroup size so clocks stabilize
+      await this._runSingleDispatch(seedWords, 200000, 0, 0, 1, 0, 0, dummyRange, wg);
 
-      // Measure full_b58 throughput (1 impossible 10-char suffix pattern)
+      // Measure prefix_range over 3 dispatches and take the median rate
+      const keysPerDispatch = wg * WORKGROUP_SIZE * KEYS_PER_THREAD;
+      const prefixRates = [];
+      for (let run = 0; run < 3; run++) {
+        const t0 = performance.now();
+        await this._runSingleDispatch(seedWords, 500000 + run * 100000, 0, 0, 1, 0, 0, dummyRange, wg);
+        const dt = (performance.now() - t0) / 1000;
+        prefixRates.push(keysPerDispatch / Math.max(0.005, dt));
+      }
+      prefixRates.sort((a, b) => a - b);
+      const ratePrefix = prefixRates[1];
+
+      // Measure full_b58 over 2 dispatches (after 1 warmup) and take the higher/stable average
       const dummyPat = packFullB58Filter([{ op: 2, text: 'ZZZZZZZZZZ' }]);
-      const t1 = performance.now();
-      await this._runSingleDispatch(seedWords, 900000, 0, 1, 1, 0, 1, dummyPat, Math.max(32, Math.floor(wg / 2)));
-      const dtFull = (performance.now() - t1) / 1000;
-      const keysFull = Math.max(32, Math.floor(wg / 2)) * WORKGROUP_SIZE * KEYS_PER_THREAD;
-      const rateFull = keysFull / Math.max(0.005, dtFull);
+      const wgFull = Math.max(32, Math.floor(wg / 2));
+      const keysFull = wgFull * WORKGROUP_SIZE * KEYS_PER_THREAD;
+      await this._runSingleDispatch(seedWords, 850000, 0, 1, 1, 0, 1, dummyPat, wgFull);
+      const fullRates = [];
+      for (let run = 0; run < 2; run++) {
+        const t1 = performance.now();
+        await this._runSingleDispatch(seedWords, 900000 + run * 100000, 0, 1, 1, 0, 1, dummyPat, wgFull);
+        const dtFull = (performance.now() - t1) / 1000;
+        fullRates.push(keysFull / Math.max(0.005, dtFull));
+      }
+      const rateFull = (fullRates[0] + fullRates[1]) / 2;
 
       return {
         ratePrefix,

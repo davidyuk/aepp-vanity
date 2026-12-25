@@ -519,11 +519,30 @@
 
   function stopGeneration() {
     if (!state.running) return;
+    const elapsedSec = (performance.now() - state.runStats.startedAt) / 1000;
+    const checked = state.runStats.checked;
+    const usedEngine = state.activeEngine;
+    const strategy = state.lastAnalysis ? state.lastAnalysis.gpuStrategy : 'prefix_range';
+
     state.running = false;
     clearInterval(state.runStats.timerId);
     gpuEngine.stop();
     stopCpuWorkers();
     updateRunUi();
+
+    // Refine benchmark estimate from sustained real run speed (>= 1.5s)
+    if (elapsedSec >= 1.5 && checked > 0) {
+      const realRate = checked / elapsedSec;
+      if (usedEngine === 'gpu') {
+        if (strategy === 'prefix_range') state.bench.gpuPrefix = realRate;
+        else state.bench.gpuFull = realRate;
+      } else if (usedEngine === 'cpu' && state.threads > 0) {
+        const perThread = realRate / state.threads;
+        if (strategy === 'prefix_range') state.bench.cpuPrefixPerThread = perThread;
+        else state.bench.cpuFullPerThread = perThread;
+      }
+      updateAnalysis();
+    }
 
     els.btnStartStop.textContent = 'Запустить генерацию';
     els.btnStartStop.classList.remove('running');
