@@ -283,6 +283,13 @@
               <span><span data-i18n="runElapsed">Время:</span> <strong class="mono" id="runElapsed">0.0 с</strong></span>
               <span><span data-i18n="runChance">Шанс:</span> <strong class="mono" id="runChance">0%</strong></span>
             </div>
+            <div class="speed-chart-box" id="speedChartBox">
+              <div class="speed-chart-head">
+                <span data-i18n="chartTitle">Скорость (последние 5 мин)</span>
+                <span class="speed-chart-stats mono" id="speedChartStats">—</span>
+              </div>
+              <canvas id="speedChart" height="72" data-i18n-aria="chartAria" aria-label="График скорости генерации за последние 5 минут"></canvas>
+            </div>
             <div class="wake-status" id="wakeLockStatus" hidden>
               <span class="dot"></span>
               <span id="wakeLockStatusText">Wake Lock</span>

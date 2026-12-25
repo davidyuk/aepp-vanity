@@ -120,6 +120,13 @@
       runSpeed: 'Скорость:',
       runElapsed: 'Время:',
       runChance: 'Шанс:',
+      chartTitle: 'Скорость (последние 5 мин)',
+      chartAria: 'График скорости генерации за последние 5 минут',
+      chartStats: 'ср. {avg} · пик {peak}',
+      chartCollecting: 'сбор данных…',
+      chartMinAgo: '-{m} мин',
+      chartSecAgo: '-{s} с',
+      chartNow: 'сейчас',
 
       // Results
       resultsAria: 'Найденные адреса и ключи',
@@ -340,6 +347,13 @@
       runSpeed: 'Speed:',
       runElapsed: 'Elapsed:',
       runChance: 'Chance:',
+      chartTitle: 'Speed (last 5 min)',
+      chartAria: 'Generation speed chart over the last 5 minutes',
+      chartStats: 'avg {avg} · peak {peak}',
+      chartCollecting: 'collecting…',
+      chartMinAgo: '-{m}m',
+      chartSecAgo: '-{s}s',
+      chartNow: 'now',
 
       // Results
       resultsAria: 'Found addresses and keys',

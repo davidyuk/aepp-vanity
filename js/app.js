@@ -42,6 +42,8 @@
       startedAt: 0,
       checked: 0,
       speedSamples: [],
+      lastSampleTime: 0,
+      lastSampleChecked: 0,
       lastUiUpdate: 0,
       currentProb: 0,
       timerId: null,
@@ -111,6 +113,8 @@
     runSpeed: $('runSpeed'),
     runElapsed: $('runElapsed'),
     runChance: $('runChance'),
+    speedChart: $('speedChart'),
+    speedChartStats: $('speedChartStats'),
 
     resultsCount: $('resultsCount'),
     resultsEmpty: $('resultsEmpty'),
@@ -246,6 +250,7 @@
     els.btnStartStop.textContent = state.running ? t('btnStop') : t('btnStart');
     updateAnalysis();
     updateResultsToolbar();
+    drawSpeedChart();
     // Update visible text inside existing result rows without re-creating DOM nodes
     const map = new Map(state.results.map((r) => [r.id, r]));
     els.resultsList.querySelectorAll('.result-item').forEach((el) => {
@@ -554,9 +559,12 @@
     }
 
     state.running = true;
-    state.runStats.startedAt = performance.now();
+    const nowStart = performance.now();
+    state.runStats.startedAt = nowStart;
     state.runStats.checked = 0;
     state.runStats.speedSamples = [];
+    state.runStats.lastSampleTime = nowStart;
+    state.runStats.lastSampleChecked = 0;
     state.runStats.currentProb = analysis.probability;
     state.runStats.foundThisRun = 0;
     state.runStats.lastUiUpdate = 0;
@@ -569,6 +577,7 @@
     els.runElapsed.textContent = '0.0 ' + t('secUnit');
     els.runChance.textContent = '0%';
     els.runProgressFill.style.width = '0%';
+    drawSpeedChart();
 
     // Start live UI timer
     clearInterval(state.runStats.timerId);
@@ -640,7 +649,7 @@
     gpuEngine.stop();
     stopCpuWorkers();
     releaseWakeLock();
-    updateRunUi();
+    updateRunUi(true);
 
     // Refine benchmark estimate from sustained real run speed (>= 1.5s)
     if (elapsedSec >= 1.5 && checked > 0) {
@@ -692,7 +701,180 @@
     }
   }
 
-  function updateRunUi() {
+  const CHART_WINDOW_MS = 5 * 60 * 1000;
+
+  function recordSpeedSample(force) {
+    const now = performance.now();
+    const dtMs = now - state.runStats.lastSampleTime;
+    const minInterval = force ? 200 : 1000;
+    if (dtMs < minInterval) return false;
+    const deltaChecked = state.runStats.checked - state.runStats.lastSampleChecked;
+    const rate = Math.max(0, deltaChecked / (dtMs / 1000));
+    state.runStats.speedSamples.push({ t: now, rate });
+    state.runStats.lastSampleTime = now;
+    state.runStats.lastSampleChecked = state.runStats.checked;
+
+    const cutoff = now - CHART_WINDOW_MS;
+    const samples = state.runStats.speedSamples;
+    while (samples.length > 0 && samples[0].t < cutoff) {
+      samples.shift();
+    }
+    return true;
+  }
+
+  function formatAxisRate(rate) {
+    if (!Number.isFinite(rate) || rate <= 0) return '0';
+    if (rate >= 1e6) return (rate / 1e6).toFixed(rate >= 1e7 ? 0 : 1) + 'M';
+    if (rate >= 1e3) return (rate / 1e3).toFixed(rate >= 1e4 ? 0 : 1) + 'K';
+    return Math.round(rate).toString();
+  }
+
+  function drawSpeedChart() {
+    const canvas = els.speedChart;
+    if (!canvas || els.runStatus.hidden) return;
+    const rect = canvas.getBoundingClientRect();
+    const cssW = Math.max(160, Math.round(rect.width));
+    const cssH = 72;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
+      canvas.width = Math.round(cssW * dpr);
+      canvas.height = Math.round(cssH * dpr);
+    }
+
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, cssW, cssH);
+
+    const samples = state.runStats.speedSamples;
+    if (samples.length === 0) {
+      els.speedChartStats.textContent = t('chartCollecting');
+      ctx.font = '11px ui-monospace, SFMono-Regular, Menlo, monospace';
+      ctx.fillStyle = 'rgba(154, 164, 184, 0.55)';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(t('chartCollecting'), cssW / 2, cssH / 2);
+      return;
+    }
+
+    let sum = 0;
+    let peak = 0;
+    for (let i = 0; i < samples.length; i++) {
+      const r = samples[i].rate;
+      sum += r;
+      if (r > peak) peak = r;
+    }
+    const avg = sum / samples.length;
+    els.speedChartStats.textContent = t('chartStats', {
+      avg: formatRate(avg),
+      peak: formatRate(peak),
+    });
+
+    const padL = 34;
+    const padR = 6;
+    const padT = 8;
+    const padB = 16;
+    const plotW = cssW - padL - padR;
+    const plotH = cssH - padT - padB;
+    const yMax = Math.max(1, peak * 1.15);
+
+    const tEnd = samples[samples.length - 1].t;
+    const tSpan = Math.max(10000, Math.min(CHART_WINDOW_MS, tEnd - samples[0].t));
+    const tStart = tEnd - tSpan;
+
+    const toX = (ts) => padL + ((ts - tStart) / tSpan) * plotW;
+    const toY = (r) => padT + plotH - (r / yMax) * plotH;
+
+    // Subtle grid lines & Y-axis labels
+    ctx.font = '9.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    const gridLevels = [0, 0.5, 1];
+    for (const lvl of gridLevels) {
+      const y = padT + plotH * (1 - lvl);
+      ctx.strokeStyle = lvl === 0 ? 'rgba(255,255,255,0.12)' : 'rgba(255,255,255,0.06)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(padL, Math.round(y) + 0.5);
+      ctx.lineTo(cssW - padR, Math.round(y) + 0.5);
+      ctx.stroke();
+
+      ctx.fillStyle = 'rgba(154, 164, 184, 0.7)';
+      ctx.fillText(formatAxisRate(yMax * lvl), padL - 5, y);
+    }
+
+    // X-axis labels
+    ctx.textBaseline = 'top';
+    ctx.fillStyle = 'rgba(102, 112, 133, 0.9)';
+    ctx.textAlign = 'left';
+    const spanSec = Math.round(tSpan / 1000);
+    ctx.fillText(
+      spanSec >= 60 ? t('chartMinAgo', { m: Math.round(spanSec / 60) }) : t('chartSecAgo', { s: spanSec }),
+      padL,
+      padT + plotH + 4
+    );
+    ctx.textAlign = 'right';
+    ctx.fillText(t('chartNow'), cssW - padR, padT + plotH + 4);
+
+    // Dashed average line
+    if (samples.length >= 2) {
+      const avgY = toY(avg);
+      ctx.save();
+      ctx.setLineDash([3, 3]);
+      ctx.strokeStyle = 'rgba(247, 41, 110, 0.55)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(padL, avgY);
+      ctx.lineTo(cssW - padR, avgY);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Build path coordinates
+    const pts = samples.map((s) => ({ x: toX(s.t), y: toY(s.rate) }));
+    const isGpu = state.activeEngine === 'gpu';
+    const lineColor = isGpu ? '#2dd4bf' : '#38bdf8';
+    const fillTop = isGpu ? 'rgba(45, 212, 191, 0.28)' : 'rgba(56, 189, 248, 0.26)';
+    const fillBot = isGpu ? 'rgba(45, 212, 191, 0.01)' : 'rgba(56, 189, 248, 0.01)';
+
+    if (pts.length >= 2) {
+      // Filled area under curve
+      const grad = ctx.createLinearGradient(0, padT, 0, padT + plotH);
+      grad.addColorStop(0, fillTop);
+      grad.addColorStop(1, fillBot);
+      ctx.beginPath();
+      ctx.moveTo(pts[0].x, padT + plotH);
+      ctx.lineTo(pts[0].x, pts[0].y);
+      for (let i = 1; i < pts.length; i++) {
+        ctx.lineTo(pts[i].x, pts[i].y);
+      }
+      ctx.lineTo(pts[pts.length - 1].x, padT + plotH);
+      ctx.closePath();
+      ctx.fillStyle = grad;
+      ctx.fill();
+
+      // Stroke line
+      ctx.beginPath();
+      ctx.moveTo(pts[0].x, pts[0].y);
+      for (let i = 1; i < pts.length; i++) {
+        ctx.lineTo(pts[i].x, pts[i].y);
+      }
+      ctx.strokeStyle = lineColor;
+      ctx.lineWidth = 1.75;
+      ctx.lineJoin = 'round';
+      ctx.lineCap = 'round';
+      ctx.stroke();
+    }
+
+    // Live dot on latest point
+    const last = pts[pts.length - 1];
+    ctx.beginPath();
+    ctx.arc(last.x, last.y, 2.75, 0, Math.PI * 2);
+    ctx.fillStyle = lineColor;
+    ctx.fill();
+  }
+
+  function updateRunUi(forceSample) {
     const dt = Math.max(0.001, (performance.now() - state.runStats.startedAt) / 1000);
     const checked = state.runStats.checked;
     const speed = checked / dt;
@@ -704,6 +886,10 @@
     els.runElapsed.textContent = dt < 60 ? dt.toFixed(1) + ' ' + t('secUnit') : PATTERN.formatDuration(dt);
     els.runChance.textContent = chance >= 99.9 ? '99.9%' : chance.toFixed(chance < 1 ? 2 : 1) + '%';
     els.runProgressFill.style.width = Math.min(100, chance).toFixed(1) + '%';
+
+    if (recordSpeedSample(Boolean(forceSample)) || forceSample) {
+      drawSpeedChart();
+    }
   }
 
   // ==================== Results Rendering & Export ====================
@@ -979,6 +1165,10 @@
       } else {
         updateWakeLockUi();
       }
+    });
+
+    window.addEventListener('resize', () => {
+      if (!els.runStatus.hidden) drawSpeedChart();
     });
 
     els.outputModeGroup.querySelectorAll('.seg-btn').forEach((btn) => {
