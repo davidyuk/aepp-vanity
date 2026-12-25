@@ -17,7 +17,7 @@
     outputMode: 'single', // 'single' | 'list'
     targetCount: 5, // 0 = unlimited
     dictPosition: 'prefix1',
-    enabledCategories: new Set(['crypto', 'nsfw', 'common']),
+    enabledCategories: new Set(DICT.getCategories().map((c) => c.id)),
     dictMinLen: 3,
     dictMaxLen: 5,
     enginePref: 'auto', // 'auto' | 'gpu' | 'cpu'
@@ -187,7 +187,7 @@
   function updateDictionaryPreview() {
     const words = getActiveDictionaryWords();
     els.dictWordCount.textContent = String(words.length);
-    const maxPreview = 180;
+    const maxPreview = 350;
     const shown = words.slice(0, maxPreview);
     els.dictWordCloud.innerHTML =
       shown.map((w) => '<span class="word-pill">' + escapeHtml(w) + '</span>').join('') +
