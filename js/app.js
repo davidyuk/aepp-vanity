@@ -568,7 +568,9 @@
 
     state.results.unshift(item);
     state.runStats.foundThisRun += 1;
-    renderResults();
+    // Append ONLY the single new card without re-rendering existing items!
+    prependResultItem(item, state.results.length);
+    updateResultsToolbar();
 
     const wantSingle = state.outputMode === 'single';
     const wantLimit = state.outputMode === 'list' && state.targetCount > 0;
@@ -622,7 +624,7 @@
     return out;
   }
 
-  function renderResults() {
+  function updateResultsToolbar() {
     const n = state.results.length;
     els.resultsCount.textContent = String(n);
     els.resultsEmpty.hidden = n > 0;
@@ -633,52 +635,87 @@
     els.btnExportJson.disabled = n === 0;
     els.btnClearResults.disabled = n === 0;
     els.btnToggleKeys.textContent = state.showAllKeys ? 'Скрыть sk_' : 'Показать sk_';
+  }
 
+  function formatSkDisplay(item) {
+    return item.revealed
+      ? item.secretKey
+      : 'sk_' + '•'.repeat(28) + item.secretKey.slice(-6);
+  }
+
+  function updateResultRowReveal(el, item) {
+    const valEl = el.querySelector('[data-sk-val]');
+    const eyeBtn = el.querySelector('[data-act="eye"]');
+    if (valEl) {
+      valEl.textContent = formatSkDisplay(item);
+      valEl.classList.toggle('masked', !item.revealed);
+    }
+    if (eyeBtn) {
+      eyeBtn.textContent = item.revealed ? 'Скрыть' : 'Показать';
+    }
+  }
+
+  function createResultElement(item, displayIdx) {
+    const div = document.createElement('div');
+    div.className = 'result-item';
+    div.dataset.id = item.id;
+    div.innerHTML =
+      '<div class="result-top">' +
+        '<div class="result-meta">' +
+          '<strong>#' + displayIdx + '</strong>' +
+          (item.matched ? '<span class="match-tag">' + escapeHtml(item.matched) + '</span>' : '') +
+          '<span>' + escapeHtml(item.elapsedSec.toFixed(2)) + ' с</span>' +
+        '</div>' +
+        '<button type="button" class="btn btn-ghost btn-sm" data-act="pair">Копировать пару</button>' +
+      '</div>' +
+      '<div class="kv-row">' +
+        '<span class="kv-key ak">ak_</span>' +
+        '<div class="kv-val">' + highlightAddressHtml(item.address, item.highlights) + '</div>' +
+        '<div class="kv-btns">' +
+          '<button type="button" class="btn btn-ghost btn-sm" data-act="ak">Копировать</button>' +
+        '</div>' +
+      '</div>' +
+      '<div class="kv-row">' +
+        '<span class="kv-key sk">sk_</span>' +
+        '<div class="kv-val' + (item.revealed ? '' : ' masked') + '" data-sk-val>' + escapeHtml(formatSkDisplay(item)) + '</div>' +
+        '<div class="kv-btns">' +
+          '<button type="button" class="btn btn-ghost btn-sm" data-act="eye">' + (item.revealed ? 'Скрыть' : 'Показать') + '</button>' +
+          '<button type="button" class="btn btn-ghost btn-sm" data-act="sk">Копировать</button>' +
+        '</div>' +
+      '</div>';
+
+    div.querySelector('[data-act="ak"]').addEventListener('click', () => copyText(item.address, 'Адрес скопирован'));
+    div.querySelector('[data-act="sk"]').addEventListener('click', () => copyText(item.secretKey, 'Приватный ключ sk_ скопирован'));
+    div.querySelector('[data-act="pair"]').addEventListener('click', () =>
+      copyText(item.address + '  ' + item.secretKey, 'Пара ak_ / sk_ скопирована')
+    );
+    div.querySelector('[data-act="eye"]').addEventListener('click', () => {
+      item.revealed = !item.revealed;
+      updateResultRowReveal(div, item);
+    });
+    return div;
+  }
+
+  function prependResultItem(item, displayIdx) {
+    const el = createResultElement(item, displayIdx);
+    els.resultsList.prepend(el);
+  }
+
+  function renderResults() {
+    updateResultsToolbar();
     els.resultsList.innerHTML = '';
+    const n = state.results.length;
     state.results.forEach((item, idx) => {
-      const displayIdx = n - idx;
-      const div = document.createElement('div');
-      div.className = 'result-item';
-      const skText = item.revealed
-        ? escapeHtml(item.secretKey)
-        : 'sk_' + '•'.repeat(28) + escapeHtml(item.secretKey.slice(-6));
+      els.resultsList.appendChild(createResultElement(item, n - idx));
+    });
+  }
 
-      div.innerHTML =
-        '<div class="result-top">' +
-          '<div class="result-meta">' +
-            '<strong>#' + displayIdx + '</strong>' +
-            (item.matched ? '<span class="match-tag">' + escapeHtml(item.matched) + '</span>' : '') +
-            '<span>' + escapeHtml(item.elapsedSec.toFixed(2)) + ' с</span>' +
-          '</div>' +
-          '<button type="button" class="btn btn-ghost btn-sm" data-act="pair">Копировать пару</button>' +
-        '</div>' +
-        '<div class="kv-row">' +
-          '<span class="kv-key ak">ak_</span>' +
-          '<div class="kv-val">' + highlightAddressHtml(item.address, item.highlights) + '</div>' +
-          '<div class="kv-btns">' +
-            '<button type="button" class="btn btn-ghost btn-sm" data-act="ak">Копировать</button>' +
-          '</div>' +
-        '</div>' +
-        '<div class="kv-row">' +
-          '<span class="kv-key sk">sk_</span>' +
-          '<div class="kv-val' + (item.revealed ? '' : ' masked') + '">' + skText + '</div>' +
-          '<div class="kv-btns">' +
-            '<button type="button" class="btn btn-ghost btn-sm" data-act="eye">' + (item.revealed ? 'Скрыть' : 'Показать') + '</button>' +
-            '<button type="button" class="btn btn-ghost btn-sm" data-act="sk">Копировать</button>' +
-          '</div>' +
-        '</div>';
-
-      div.querySelector('[data-act="ak"]').addEventListener('click', () => copyText(item.address, 'Адрес скопирован'));
-      div.querySelector('[data-act="sk"]').addEventListener('click', () => copyText(item.secretKey, 'Приватный ключ sk_ скопирован'));
-      div.querySelector('[data-act="pair"]').addEventListener('click', () =>
-        copyText(item.address + '  ' + item.secretKey, 'Пара ak_ / sk_ скопирована')
-      );
-      div.querySelector('[data-act="eye"]').addEventListener('click', () => {
-        item.revealed = !item.revealed;
-        renderResults();
-      });
-
-      els.resultsList.appendChild(div);
+  function updateAllRevealStates() {
+    updateResultsToolbar();
+    const map = new Map(state.results.map((r) => [r.id, r]));
+    els.resultsList.querySelectorAll('.result-item').forEach((el) => {
+      const item = map.get(el.dataset.id);
+      if (item) updateResultRowReveal(el, item);
     });
   }
 
@@ -843,7 +880,7 @@
     els.btnToggleKeys.addEventListener('click', () => {
       state.showAllKeys = !state.showAllKeys;
       for (const r of state.results) r.revealed = state.showAllKeys;
-      renderResults();
+      updateAllRevealStates();
     });
     els.btnCopyAll.addEventListener('click', () => {
       const txt = state.results.map((r) => r.address + '\t' + r.secretKey).join('\n');
