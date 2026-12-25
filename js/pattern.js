@@ -1,0 +1,892 @@
+/**
+ * Pattern parser, Base58 validator, EXACT probability & ETA estimator,
+ * fast CPU matcher, GPU filter compiler, and UI match highlighter.
+ *
+ * Supported modes:
+ * 1. 'parts'      — Visual anatomy builder: prefix, contains (middle), suffix
+ * 2. 'mask'       — Template mask after ak_:
+ *                   * = any sequence of chars
+ *                   ? = any single Base58 char
+ *                   # = any digit 1-9
+ *                   @ = any Base58 letter (A-Z, a-z without O, I, l)
+ *                   literal chars = exact (or case-insensitive)
+ * 3. 'dictionary' — English & NSFW dictionary words at:
+ *                   - 'prefix' (immediately after ak_, e.g. ak_fuck...)
+ *                   - 'prefix1' (after ak_<any 1 char>, e.g. ak_2fuck... — MUCH faster!)
+ *                   - 'suffix' (at the very end, e.g. ...fuck)
+ *                   - 'contains' (anywhere)
+ * 4. 'regex'      — Raw JavaScript RegExp applied to body (after ak_)
+ */
+(function (root) {
+  'use strict';
+
+  const B58 = root.AEBase58 || (typeof require !== 'undefined' ? require('./base58.js') : null);
+  const ALPHABET = B58.ALPHABET;
+  const DIGITS_58 = '123456789';
+  const LETTERS_58 = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+  const UPPER_58 = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+  const LOWER_58 = 'abcdefghijkmnopqrstuvwxyz';
+
+  function escapeRegex(str) {
+    return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  }
+
+  /**
+   * Build case variants for a Base58 prefix string, capped at `limit` to avoid
+   * exponential blowup on very long case-insensitive prefixes.
+   */
+  function expandCaseVariants(str, caseSensitive, limit) {
+    const maxV = limit || 512;
+    let variants = [''];
+    for (let i = 0; i < str.length; i++) {
+      const choices = B58.getValidCharCases(str[i], caseSensitive);
+      if (choices.length === 0) return { variants: [], overflow: false };
+      if (variants.length * choices.length > maxV) {
+        return { variants: null, overflow: true };
+      }
+      const next = [];
+      for (let v = 0; v < variants.length; v++) {
+        for (let c = 0; c < choices.length; c++) {
+          next.push(variants[v] + choices[c]);
+        }
+      }
+      variants = next;
+    }
+    return { variants, overflow: false };
+  }
+
+  /**
+   * Effective probability multiplier for a single character position in
+   * uniform Base58 space (58 symbols total).
+   */
+  function charProbability(ch, caseSensitive) {
+    if (ch === '?') return 1;
+    if (ch === '#') return DIGITS_58.length / 58;
+    if (ch === '@') return LETTERS_58.length / 58;
+    const choices = B58.getValidCharCases(ch, caseSensitive);
+    return choices.length / 58;
+  }
+
+  /**
+   * Exact probability for a prefix string (possibly case-insensitive),
+   * optionally skipping `skipFirst` leading characters (0 or 1).
+   */
+  function computePrefixProbability(prefix, caseSensitive, skipFirst) {
+    if (!prefix) return 1;
+    const skip = skipFirst || 0;
+    const expanded = expandCaseVariants(prefix, caseSensitive, 256);
+
+    if (!expanded.overflow && expanded.variants) {
+      if (expanded.variants.length === 0) return 0;
+      let total = 0;
+      for (let i = 0; i < expanded.variants.length; i++) {
+        total += B58.exactPrefixProbabilityWithWildcard(expanded.variants[i], skip);
+      }
+      return Math.min(1, total);
+    }
+
+    // Long case-insensitive prefix: use exact first-char scaling * remaining chars
+    let p = 1;
+    const firstChoices = B58.getValidCharCases(prefix[0], caseSensitive);
+    if (firstChoices.length === 0) return 0;
+    if (skip === 0) {
+      let firstP = 0;
+      for (let i = 0; i < firstChoices.length; i++) {
+        firstP += B58.exactPrefixProbability(firstChoices[i]);
+      }
+      p *= firstP;
+    } else {
+      p *= firstChoices.length / 58;
+    }
+    for (let i = 1; i < prefix.length; i++) {
+      const cp = charProbability(prefix[i], caseSensitive);
+      if (cp === 0) return 0;
+      p *= cp;
+    }
+    return Math.min(1, p);
+  }
+
+  /**
+   * Probability for a suffix pattern (characters at end of ~49.5-char Base58 body).
+   */
+  function computeSuffixProbability(suffix, caseSensitive) {
+    if (!suffix) return 1;
+    let p = 1;
+    for (let i = 0; i < suffix.length; i++) {
+      const cp = charProbability(suffix[i], caseSensitive);
+      if (cp === 0) return 0;
+      p *= cp;
+    }
+    return p;
+  }
+
+  /**
+   * Probability for a substring appearing anywhere in an ~49.5-char Base58 body.
+   * P(at least one match) ≈ 1 - (1 - p_single)^positions
+   */
+  function computeContainsProbability(substr, caseSensitive) {
+    if (!substr) return 1;
+    const avgLen = 49.49; // exact expected length: 0.4856*50 + 0.5056*49 + 0.0089*48
+    if (substr.length > 50) return 0;
+    let pSingle = 1;
+    for (let i = 0; i < substr.length; i++) {
+      const cp = charProbability(substr[i], caseSensitive);
+      if (cp === 0) return 0;
+      pSingle *= cp;
+    }
+    const positions = Math.max(1, avgLen - substr.length + 1);
+    if (pSingle * positions < 1e-4) {
+      return Math.min(1, pSingle * positions);
+    }
+    return 1 - Math.pow(1 - pSingle, positions);
+  }
+
+  /**
+   * Estimate probability for a mask pattern like "2ab*xy", "2??cat", "*777*".
+   */
+  function computeMaskProbability(mask, caseSensitive) {
+    if (!mask) return 1;
+    const clean = mask.replace(/\*+/g, '*');
+    if (clean === '*') return 1;
+
+    const parts = clean.split('*');
+    let p = 1;
+
+    for (let idx = 0; idx < parts.length; idx++) {
+      const part = parts[idx];
+      if (!part) continue;
+
+      if (idx === 0) {
+        // Anchored at start (may contain ?/#/@)
+        let leadingQ = 0;
+        while (leadingQ < part.length && part[leadingQ] === '?') leadingQ++;
+        const afterQ = part.slice(leadingQ);
+        if (leadingQ === 0) {
+          // Exact leading literals up to first wildcard
+          const m = part.match(/^([^?#@]+)/);
+          const litPrefix = m ? m[1] : '';
+          const rest = part.slice(litPrefix.length);
+          if (litPrefix) p *= computePrefixProbability(litPrefix, caseSensitive, 0);
+          for (let i = 0; i < rest.length; i++) {
+            p *= charProbability(rest[i], caseSensitive);
+          }
+        } else if (leadingQ === 1 && afterQ) {
+          const m = afterQ.match(/^([^?#@]+)/);
+          const litPrefix = m ? m[1] : '';
+          const rest = afterQ.slice(litPrefix.length);
+          if (litPrefix) p *= computePrefixProbability(litPrefix, caseSensitive, 1);
+          for (let i = 0; i < rest.length; i++) {
+            p *= charProbability(rest[i], caseSensitive);
+          }
+        } else {
+          for (let i = 0; i < part.length; i++) {
+            p *= charProbability(part[i], caseSensitive);
+          }
+        }
+      } else if (idx === parts.length - 1) {
+        // Anchored at end
+        p *= computeSuffixProbability(part, caseSensitive);
+      } else {
+        // Floating middle segment
+        p *= computeContainsProbability(part, caseSensitive);
+      }
+      if (p === 0) return 0;
+    }
+    return Math.min(1, p);
+  }
+
+  /**
+   * Build a validation & probability analysis report for the user's configuration.
+   * Returned object also powers the UI warnings, ETA display, and runtime matchers.
+   */
+  function analyzeConfig(config) {
+    const mode = config.mode || 'parts';
+    const caseSensitive = Boolean(config.caseSensitive);
+    const errors = [];
+    const warnings = [];
+    let probability = 0;
+    let canUseGpu = false;
+    let gpuStrategy = 'none'; // 'prefix_range' | 'full_b58' | 'none'
+    let prefixNote = null;
+    let effectiveWords = [];
+    let invalidChars = [];
+
+    if (mode === 'parts') {
+      const prefix = (config.prefix || '').trim();
+      const contains = (config.contains || '').trim();
+      const suffix = (config.suffix || '').trim();
+
+      if (!prefix && !contains && !suffix) {
+        warnings.push('Укажите хотя бы одно условие: начало, середину или конец адреса.');
+        return {
+          valid: false,
+          mode,
+          probability: 0,
+          errors,
+          warnings,
+          invalidChars,
+          canUseGpu: false,
+          gpuStrategy: 'none',
+          summary: 'Любой адрес',
+        };
+      }
+
+      const checkPart = (str, label) => {
+        if (!str) return;
+        for (let i = 0; i < str.length; i++) {
+          const ch = str[i];
+          const choices = B58.getValidCharCases(ch, caseSensitive);
+          if (choices.length === 0) {
+            invalidChars.push({ char: ch, field: label });
+          }
+        }
+        if (!caseSensitive) {
+          const mixed = [];
+          for (let i = 0; i < str.length; i++) {
+            const ch = str[i];
+            if (ch === 'l' || ch === 'L') {
+              mixed.push('«' + ch + '» (в Base58 есть только заглавная L)');
+            } else if (ch === 'i' || ch === 'I') {
+              mixed.push('«' + ch + '» (в Base58 есть только строчная i)');
+            }
+          }
+          if (mixed.length > 0) {
+            warnings.push(
+              'Поле «' + label + '»: учтено ограничение Base58 — ' + [...new Set(mixed)].join(', ') + '.'
+            );
+          }
+        }
+      };
+
+      checkPart(prefix, 'Начало');
+      checkPart(contains, 'Середина');
+      checkPart(suffix, 'Конец');
+
+      if (invalidChars.length > 0) {
+        const list = [...new Set(invalidChars.map((x) => x.char))].join(', ');
+        errors.push(
+          'Символы, невозможные в Base58: ' + list + '. В адресах æternity нет символов 0, O, I, l.'
+        );
+      }
+
+      if (prefix.length + suffix.length > 50) {
+        errors.push('Суммарная длина начала и конца превышает максимальную длину адреса (50 символов).');
+      }
+
+      if (errors.length === 0) {
+        const pPre = computePrefixProbability(prefix, caseSensitive, 0);
+        const pMid = computeContainsProbability(contains, caseSensitive);
+        const pSuf = computeSuffixProbability(suffix, caseSensitive);
+        probability = pPre * pMid * pSuf;
+
+        if (prefix && !contains && !suffix) {
+          canUseGpu = true;
+          gpuStrategy = 'prefix_range';
+          if (prefix[0] !== '2' && prefix[0] !== '1') {
+            prefixNote =
+              'Адреса ak_ начинаются с «2» в ~49.4% случаев, а с «' +
+              prefix[0] +
+              '» — только в ~0.89% случаев (длина 49). Чтобы ускорить поиск в ~55×, попробуйте «2' +
+              prefix +
+              '» или режим «После ak_?».';
+            warnings.push(prefixNote);
+          } else if (prefix.startsWith('2') && prefix.length >= 2) {
+            const p2 = B58.exactPrefixProbability(prefix.slice(0, 2));
+            if (p2 < 0.002) {
+              warnings.push(
+                'Комбинация «' +
+                  prefix.slice(0, 2) +
+                  '» встречается реже, чем «21»–«2w», так как 50-символьные адреса заканчиваются примерно на «2w».'
+              );
+            }
+          }
+        } else {
+          canUseGpu = true;
+          gpuStrategy = 'full_b58';
+        }
+      }
+
+      const partsDesc = [];
+      if (prefix) partsDesc.push('нач. «' + prefix + '»');
+      if (contains) partsDesc.push('внутри «' + contains + '»');
+      if (suffix) partsDesc.push('кон. «' + suffix + '»');
+
+      return {
+        valid: errors.length === 0 && probability > 0,
+        mode,
+        probability,
+        errors,
+        warnings,
+        invalidChars,
+        canUseGpu,
+        gpuStrategy,
+        summary: partsDesc.join(' + '),
+      };
+    }
+
+    if (mode === 'dictionary') {
+      const words = Array.isArray(config.words) ? config.words.filter(Boolean) : [];
+      const dictPosition = config.dictPosition || 'prefix1'; // 'prefix' | 'prefix1' | 'suffix' | 'contains'
+
+      if (words.length === 0) {
+        errors.push('Выберите хотя бы одну категорию словаря или добавьте свои слова.');
+        return {
+          valid: false,
+          mode,
+          probability: 0,
+          errors,
+          warnings,
+          invalidChars,
+          canUseGpu: false,
+          gpuStrategy: 'none',
+          effectiveWords: [],
+          summary: 'Пустой словарь',
+        };
+      }
+
+      effectiveWords = words.filter((w) => B58.canMatchInBase58(w, caseSensitive));
+      if (effectiveWords.length === 0) {
+        errors.push('Ни одно слово из выбранного набора не подходит для Base58 с текущими настройками регистра.');
+      }
+
+      if (errors.length === 0) {
+        if (dictPosition === 'prefix' || dictPosition === 'prefix1') {
+          const skip = dictPosition === 'prefix1' ? 1 : 0;
+          // Deduplicate overlapping prefixes (if 'cat' is in list, 'cats' adds no extra probability)
+          const sorted = [...effectiveWords].sort((a, b) => a.length - b.length);
+          const minimal = [];
+          for (const w of sorted) {
+            const cmp = caseSensitive ? w : w.toLowerCase();
+            if (!minimal.some((m) => cmp.startsWith(caseSensitive ? m : m.toLowerCase()))) {
+              minimal.push(w);
+            }
+          }
+          let sumP = 0;
+          for (const w of minimal) {
+            sumP += computePrefixProbability(w, caseSensitive, skip);
+          }
+          probability = Math.min(1, sumP);
+          if (dictPosition === 'prefix') {
+            warnings.push(
+              'Совет: «ak_2слово» (режим «После ak_?») находится примерно в ~10–55× быстрее, потому что ~49% всех адресов начинаются с «2».'
+            );
+            canUseGpu = true;
+            gpuStrategy = 'prefix_range';
+          } else {
+            canUseGpu = true;
+            gpuStrategy = 'full_b58';
+          }
+        } else if (dictPosition === 'suffix') {
+          const sorted = [...effectiveWords].sort((a, b) => a.length - b.length);
+          const minimal = [];
+          for (const w of sorted) {
+            const cmp = caseSensitive ? w : w.toLowerCase();
+            if (!minimal.some((m) => cmp.endsWith(caseSensitive ? m : m.toLowerCase()))) {
+              minimal.push(w);
+            }
+          }
+          let sumP = 0;
+          for (const w of minimal) {
+            sumP += computeSuffixProbability(w, caseSensitive);
+          }
+          probability = Math.min(1, sumP);
+          canUseGpu = true;
+          gpuStrategy = 'full_b58';
+        } else {
+          // contains — probability union approximation: 1 - prod(1 - p_i)
+          let probMiss = 1;
+          for (const w of effectiveWords) {
+            probMiss *= 1 - computeContainsProbability(w, caseSensitive);
+          }
+          probability = Math.min(1, 1 - probMiss);
+          canUseGpu = true;
+          gpuStrategy = 'full_b58';
+        }
+      }
+
+      const posLabel = {
+        prefix: 'сразу после ak_',
+        prefix1: 'после ak_?',
+        suffix: 'в конце адреса',
+        contains: 'где угодно',
+      }[dictPosition];
+
+      return {
+        valid: errors.length === 0 && probability > 0,
+        mode,
+        probability,
+        errors,
+        warnings,
+        invalidChars,
+        canUseGpu,
+        gpuStrategy,
+        effectiveWords,
+        summary: effectiveWords.length + ' слов (' + posLabel + ')',
+      };
+    }
+
+    if (mode === 'mask') {
+      const mask = (config.mask || '').trim();
+      if (!mask) {
+        warnings.push('Введите маску, например: 2cat* или *777 или 2??win.');
+        return {
+          valid: false,
+          mode,
+          probability: 0,
+          errors,
+          warnings,
+          invalidChars,
+          canUseGpu: false,
+          gpuStrategy: 'none',
+          summary: 'Пустая маска',
+        };
+      }
+      for (let i = 0; i < mask.length; i++) {
+        const ch = mask[i];
+        if (ch === '*' || ch === '?' || ch === '#' || ch === '@') continue;
+        if (B58.getValidCharCases(ch, caseSensitive).length === 0) {
+          invalidChars.push({ char: ch, field: 'Маска' });
+        }
+      }
+      if (invalidChars.length > 0) {
+        errors.push(
+          'Невозможные символы Base58 в маске: ' + [...new Set(invalidChars.map((x) => x.char))].join(', ')
+        );
+      }
+      const fixedLen = mask.replace(/\*/g, '').length;
+      if (fixedLen > 50) {
+        errors.push('Фиксированная часть маски длиннее максимального адреса (50 символов).');
+      }
+      if (errors.length === 0) {
+        probability = computeMaskProbability(mask, caseSensitive);
+        // Masks run on CPU or GPU full_b58 when simple; let GPU handle simple literal masks too
+        const isPurePrefix = /^[^*?#@]+\*?$/.test(mask);
+        if (isPurePrefix) {
+          canUseGpu = true;
+          gpuStrategy = 'prefix_range';
+        } else {
+          canUseGpu = false;
+          gpuStrategy = 'none';
+          warnings.push('Сложная маска выполняется на CPU (все ядра Web Workers) для максимальной точности.');
+        }
+      }
+      return {
+        valid: errors.length === 0 && probability > 0,
+        mode,
+        probability,
+        errors,
+        warnings,
+        invalidChars,
+        canUseGpu,
+        gpuStrategy,
+        summary: 'маска «' + mask + '»',
+      };
+    }
+
+    if (mode === 'regex') {
+      const expr = (config.regex || '').trim();
+      if (!expr) {
+        warnings.push('Введите регулярное выражение для части адреса после ak_.');
+        return {
+          valid: false,
+          mode,
+          probability: 0,
+          errors,
+          warnings,
+          invalidChars,
+          canUseGpu: false,
+          gpuStrategy: 'none',
+          summary: 'Пустое Regex',
+        };
+      }
+      try {
+        new RegExp(expr, caseSensitive ? '' : 'i');
+      } catch (err) {
+        errors.push('Ошибка синтаксиса RegExp: ' + err.message);
+      }
+      if (errors.length === 0) {
+        probability = estimateRegexProbability(expr, caseSensitive);
+        warnings.push('Regex выполняется на CPU (Web Workers). Оценка вероятности приблизительная (Монте-Карло).');
+      }
+      return {
+        valid: errors.length === 0,
+        mode,
+        probability,
+        errors,
+        warnings,
+        invalidChars,
+        canUseGpu: false,
+        gpuStrategy: 'none',
+        isApproxProbability: true,
+        summary: '/' + expr + '/' + (caseSensitive ? '' : 'i'),
+      };
+    }
+
+    return {
+      valid: false,
+      mode,
+      probability: 0,
+      errors: ['Неизвестный режим поиска'],
+      warnings,
+      invalidChars,
+      canUseGpu: false,
+      gpuStrategy: 'none',
+      summary: '',
+    };
+  }
+
+  /**
+   * Quick Monte-Carlo probability estimate for arbitrary Regexes using
+   * realistic random 36-byte Base58 strings (sampled in <2 ms).
+   */
+  function estimateRegexProbability(expr, caseSensitive) {
+    let re;
+    try {
+      re = new RegExp(expr, caseSensitive ? '' : 'i');
+    } catch (_) {
+      return 0;
+    }
+    const samples = 2500;
+    let hits = 0;
+    const buf = new Uint8Array(36);
+    const outCodes = new Uint8Array(56);
+    const scratch = new Uint8Array(56);
+    for (let s = 0; s < samples; s++) {
+      for (let i = 0; i < 36; i++) buf[i] = (Math.random() * 256) | 0;
+      const len = B58.encodeBase58Into(buf, outCodes, scratch);
+      let str = '';
+      for (let i = 0; i < len; i++) str += String.fromCharCode(outCodes[i]);
+      if (re.test(str)) hits++;
+    }
+    if (hits > 0) return hits / samples;
+    // Heuristic lower bound if no hit in 2500 samples
+    const cleanLen = expr.replace(/[^A-Za-z0-9]/g, '').length || 4;
+    return Math.pow(1 / (caseSensitive ? 58 : 34), Math.min(cleanLen, 10));
+  }
+
+  /**
+   * Compile a config into a fast CPU matcher returning `{ matched: string, start: number, end: number } | null`
+   * plus optional `pubkeyRanges` for ultra-fast pre-filtering (skips SHA-256 + Base58!).
+   */
+  function compileMatcher(config) {
+    const mode = config.mode || 'parts';
+    const caseSensitive = Boolean(config.caseSensitive);
+
+    if (mode === 'parts') {
+      const prefix = (config.prefix || '').trim();
+      const contains = (config.contains || '').trim();
+      const suffix = (config.suffix || '').trim();
+      const pCmp = caseSensitive ? prefix : prefix.toLowerCase();
+      const mCmp = caseSensitive ? contains : contains.toLowerCase();
+      const sCmp = caseSensitive ? suffix : suffix.toLowerCase();
+
+      let pubkeyRanges = null;
+      if (prefix && !contains && !suffix) {
+        const exp = expandCaseVariants(prefix, caseSensitive, 512);
+        if (!exp.overflow && exp.variants && exp.variants.length > 0) {
+          pubkeyRanges = B58.buildMergedPubkeyRanges(exp.variants);
+        }
+      }
+
+      const match = (body) => {
+        const hay = caseSensitive ? body : body.toLowerCase();
+        if (pCmp && !hay.startsWith(pCmp)) return null;
+        if (sCmp && !hay.endsWith(sCmp)) return null;
+        if (mCmp) {
+          const idx = hay.indexOf(mCmp);
+          if (idx === -1) return null;
+        }
+        const highlights = [];
+        if (prefix) highlights.push({ start: 0, end: prefix.length, label: prefix });
+        if (contains) {
+          const idx = hay.indexOf(mCmp);
+          if (idx >= 0) highlights.push({ start: idx, end: idx + contains.length, label: contains });
+        }
+        if (suffix) {
+          highlights.push({ start: body.length - suffix.length, end: body.length, label: suffix });
+        }
+        return {
+          label: [prefix, contains, suffix].filter(Boolean).join(' · '),
+          highlights,
+        };
+      };
+
+      return { match, pubkeyRanges, prefixOnly: Boolean(prefix && !contains && !suffix) };
+    }
+
+    if (mode === 'dictionary') {
+      const dictPosition = config.dictPosition || 'prefix1';
+      const rawWords = Array.isArray(config.words) ? config.words.filter(Boolean) : [];
+      const words = rawWords
+        .filter((w) => B58.canMatchInBase58(w, caseSensitive))
+        .map((w) => ({
+          raw: w,
+          cmp: caseSensitive ? w : w.toLowerCase(),
+        }))
+        .sort((a, b) => b.raw.length - a.raw.length); // longest match wins for highlighting
+
+      // Build fast prefix-bucket lookup map by first 1-2 chars
+      const bucketMap = new Map();
+      if (dictPosition === 'prefix' || dictPosition === 'prefix1' || dictPosition === 'suffix') {
+        for (const entry of words) {
+          const key = dictPosition === 'suffix'
+            ? entry.cmp.charAt(entry.cmp.length - 1)
+            : entry.cmp.charAt(0);
+          if (!bucketMap.has(key)) bucketMap.set(key, []);
+          bucketMap.get(key).push(entry);
+        }
+      }
+
+      let pubkeyRanges = null;
+      if (dictPosition === 'prefix') {
+        const allVariants = [];
+        let overflow = false;
+        for (const entry of words) {
+          const exp = expandCaseVariants(entry.raw, caseSensitive, 64);
+          if (exp.overflow || !exp.variants) {
+            overflow = true;
+            break;
+          }
+          for (let i = 0; i < exp.variants.length; i++) allVariants.push(exp.variants[i]);
+          if (allVariants.length > 2048) {
+            overflow = true;
+            break;
+          }
+        }
+        if (!overflow && allVariants.length > 0) {
+          pubkeyRanges = B58.buildMergedPubkeyRanges(allVariants);
+        }
+      }
+
+      // Build Aho-like / RegExp fast matcher for 'contains'
+      let containsRe = null;
+      if (dictPosition === 'contains' && words.length > 0) {
+        const alt = words.map((w) => escapeRegex(w.raw)).join('|');
+        containsRe = new RegExp(alt, caseSensitive ? '' : 'i');
+      }
+
+      const match = (body) => {
+        const hay = caseSensitive ? body : body.toLowerCase();
+        if (dictPosition === 'prefix') {
+          const bucket = bucketMap.get(hay.charAt(0));
+          if (!bucket) return null;
+          for (let i = 0; i < bucket.length; i++) {
+            const e = bucket[i];
+            if (hay.startsWith(e.cmp)) {
+              return {
+                label: e.raw,
+                highlights: [{ start: 0, end: e.raw.length, label: e.raw }],
+              };
+            }
+          }
+          return null;
+        }
+        if (dictPosition === 'prefix1') {
+          if (hay.length < 2) return null;
+          const bucket = bucketMap.get(hay.charAt(1));
+          if (!bucket) return null;
+          for (let i = 0; i < bucket.length; i++) {
+            const e = bucket[i];
+            if (hay.startsWith(e.cmp, 1)) {
+              return {
+                label: e.raw,
+                highlights: [{ start: 1, end: 1 + e.raw.length, label: e.raw }],
+              };
+            }
+          }
+          return null;
+        }
+        if (dictPosition === 'suffix') {
+          const bucket = bucketMap.get(hay.charAt(hay.length - 1));
+          if (!bucket) return null;
+          for (let i = 0; i < bucket.length; i++) {
+            const e = bucket[i];
+            if (hay.endsWith(e.cmp)) {
+              return {
+                label: e.raw,
+                highlights: [{ start: body.length - e.raw.length, end: body.length, label: e.raw }],
+              };
+            }
+          }
+          return null;
+        }
+        if (containsRe) {
+          const m = containsRe.exec(body);
+          if (m) {
+            return {
+              label: m[0],
+              highlights: [{ start: m.index, end: m.index + m[0].length, label: m[0] }],
+            };
+          }
+        }
+        return null;
+      };
+
+      return { match, pubkeyRanges, prefixOnly: dictPosition === 'prefix' };
+    }
+
+    if (mode === 'mask') {
+      const mask = (config.mask || '').trim();
+      let reStr = '^';
+      for (let i = 0; i < mask.length; i++) {
+        const ch = mask[i];
+        if (ch === '*') reStr += '.*';
+        else if (ch === '?') reStr += '.';
+        else if (ch === '#') reStr += '[1-9]';
+        else if (ch === '@') reStr += '[A-HJ-NP-Za-km-z]';
+        else reStr += escapeRegex(ch);
+      }
+      reStr += '$';
+      const re = new RegExp(reStr, caseSensitive ? '' : 'i');
+
+      let pubkeyRanges = null;
+      const pureMatch = mask.match(/^([^*?#@]+)\*?$/);
+      if (pureMatch) {
+        const exp = expandCaseVariants(pureMatch[1], caseSensitive, 512);
+        if (!exp.overflow && exp.variants && exp.variants.length > 0) {
+          pubkeyRanges = B58.buildMergedPubkeyRanges(exp.variants);
+        }
+      }
+
+      const match = (body) => {
+        if (!re.test(body)) return null;
+        // Highlight non-wildcard literal anchors
+        const highlights = [];
+        const lead = mask.match(/^([^*?#@]+)/);
+        if (lead) highlights.push({ start: 0, end: lead[1].length, label: lead[1] });
+        const trail = mask.match(/([^*?#@]+)$/);
+        if (trail && (!lead || trail[1] !== mask)) {
+          highlights.push({ start: body.length - trail[1].length, end: body.length, label: trail[1] });
+        }
+        return { label: mask, highlights };
+      };
+      return { match, pubkeyRanges, prefixOnly: Boolean(pureMatch) };
+    }
+
+    if (mode === 'regex') {
+      const re = new RegExp(config.regex || '', caseSensitive ? '' : 'i');
+      const match = (body) => {
+        const m = re.exec(body);
+        if (!m) return null;
+        return {
+          label: m[0] || config.regex,
+          highlights: m[0] ? [{ start: m.index, end: m.index + m[0].length, label: m[0] }] : [],
+        };
+      };
+      return { match, pubkeyRanges: null, prefixOnly: false };
+    }
+
+    return { match: () => null, pubkeyRanges: null, prefixOnly: false };
+  }
+
+  /**
+   * Build compact GPU filter descriptor for WebGPU WGSL shader.
+   */
+  function buildGpuFilterSpec(config) {
+    const mode = config.mode || 'parts';
+    const caseSensitive = Boolean(config.caseSensitive);
+
+    // Strategy 1: prefix_range (NO SHA-256 / NO Base58 on GPU!)
+    const compiled = compileMatcher(config);
+    if (compiled.pubkeyRanges && compiled.pubkeyRanges.length > 0 && compiled.pubkeyRanges.length <= 2048) {
+      const ranges = compiled.pubkeyRanges;
+      const flat = new Uint32Array(ranges.length * 16);
+      for (let i = 0; i < ranges.length; i++) {
+        flat.set(ranges[i].loWords, i * 16);
+        flat.set(ranges[i].hiWords, i * 16 + 8);
+      }
+      return {
+        strategy: 'prefix_range',
+        rangeCount: ranges.length,
+        rangeBuffer: flat,
+      };
+    }
+
+    // Strategy 2: full_b58 (GPU computes double SHA-256 + Base58 50-byte string and tests patterns!)
+    if (mode === 'parts' || mode === 'dictionary') {
+      const patterns = [];
+      // Pattern encoding: { pos: 0=prefix, 1=prefix1, 2=suffix, 3=contains, str, caseSensitive }
+      if (mode === 'parts') {
+        const pre = (config.prefix || '').trim();
+        const mid = (config.contains || '').trim();
+        const suf = (config.suffix || '').trim();
+        // GPU does AND matching for 'parts' mode
+        if (pre) patterns.push({ op: 0, text: pre });
+        if (mid) patterns.push({ op: 3, text: mid });
+        if (suf) patterns.push({ op: 2, text: suf });
+        return {
+          strategy: 'full_b58',
+          matchAll: true,
+          caseSensitive,
+          patterns,
+        };
+      } else {
+        const pos = config.dictPosition || 'prefix1';
+        const opMap = { prefix: 0, prefix1: 1, suffix: 2, contains: 3 };
+        const op = opMap[pos] !== undefined ? opMap[pos] : 1;
+        const words = (config.words || []).filter((w) => B58.canMatchInBase58(w, caseSensitive));
+        // Cap pattern list for GPU buffer sanity (huge lists still easily fit in a few KB)
+        if (words.length > 0 && words.length <= 2048) {
+          for (const w of words) patterns.push({ op, text: w });
+          return {
+            strategy: 'full_b58',
+            matchAll: false,
+            caseSensitive,
+            patterns,
+          };
+        }
+      }
+    }
+
+    return null;
+  }
+
+  /**
+   * Format ETA duration in natural Russian.
+   */
+  function formatDuration(seconds) {
+    if (!Number.isFinite(seconds) || seconds < 0) return '∞';
+    if (seconds < 0.05) return 'мгновенно';
+    if (seconds < 1) return (seconds * 1000).toFixed(0) + ' мс';
+    if (seconds < 60) return seconds.toFixed(seconds < 10 ? 1 : 0) + ' сек';
+    const mins = seconds / 60;
+    if (mins < 60) return mins.toFixed(mins < 10 ? 1 : 0) + ' мин';
+    const hours = mins / 60;
+    if (hours < 24) return hours.toFixed(hours < 10 ? 1 : 0) + ' ч';
+    const days = hours / 24;
+    if (days < 365) return days.toFixed(days < 10 ? 1 : 0) + ' дн';
+    const years = days / 365.25;
+    if (years < 1000) return years.toFixed(years < 10 ? 1 : 0) + ' лет';
+    if (years < 1e6) return (years / 1e3).toFixed(1) + ' тыс. лет';
+    if (years < 1e9) return (years / 1e6).toFixed(1) + ' млн лет';
+    if (years < 1e12) return (years / 1e9).toFixed(1) + ' млрд лет';
+    return '>' + Math.round(years / 1e9).toExponential(1) + ' млрд лет';
+  }
+
+  function formatNumber(n) {
+    if (!Number.isFinite(n)) return '∞';
+    if (n < 1000) return Math.round(n).toString();
+    if (n < 1e6) return (n / 1e3).toFixed(n < 1e4 ? 1 : 0) + ' тыс.';
+    if (n < 1e9) return (n / 1e6).toFixed(n < 1e7 ? 2 : 1) + ' млн';
+    if (n < 1e12) return (n / 1e9).toFixed(n < 1e10 ? 2 : 1) + ' млрд';
+    if (n < 1e15) return (n / 1e12).toFixed(1) + ' трлн';
+    return n.toExponential(2);
+  }
+
+  const api = {
+    analyzeConfig,
+    compileMatcher,
+    buildGpuFilterSpec,
+    expandCaseVariants,
+    computePrefixProbability,
+    computeSuffixProbability,
+    computeContainsProbability,
+    formatDuration,
+    formatNumber,
+  };
+
+  root.AEPattern = api;
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = api;
+  }
+})(typeof self !== 'undefined' ? self : globalThis);

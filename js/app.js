@@ -1,0 +1,870 @@
+(function () {
+  'use strict';
+
+  const B58 = window.AEBase58;
+  const CRYPTO = window.AECrypto;
+  const DICT = window.AEDictionary;
+  const PATTERN = window.AEPattern;
+  const GpuEngine = window.AEGpuEngine;
+
+  // ==================== State ====================
+  const maxCores = Math.max(1, Math.min(32, navigator.hardwareConcurrency || 4));
+  const defaultThreads = Math.max(1, maxCores - (maxCores > 2 ? 1 : 0));
+
+  const state = {
+    mode: 'parts', // 'parts' | 'dictionary' | 'mask' | 'regex'
+    caseSensitive: false,
+    outputMode: 'single', // 'single' | 'list'
+    targetCount: 5, // 0 = unlimited
+    dictPosition: 'prefix1',
+    enabledCategories: new Set(['crypto', 'nsfw', 'common']),
+    dictMinLen: 3,
+    dictMaxLen: 5,
+    enginePref: 'auto', // 'auto' | 'gpu' | 'cpu'
+    threads: defaultThreads,
+    running: false,
+    activeEngine: null, // 'gpu' | 'cpu'
+    showAllKeys: false,
+    results: [],
+    bench: {
+      cpuPrefixPerThread: 2000,
+      cpuFullPerThread: 1500,
+      gpuPrefix: 0,
+      gpuFull: 0,
+      gpuReady: false,
+      gpuName: null,
+      gpuError: null,
+      measured: false,
+    },
+    runStats: {
+      startedAt: 0,
+      checked: 0,
+      speedSamples: [],
+      lastUiUpdate: 0,
+      currentProb: 0,
+      timerId: null,
+    },
+  };
+
+  let workers = [];
+  const gpuEngine = new GpuEngine();
+
+  // ==================== DOM Helpers ====================
+  const $ = (id) => document.getElementById(id);
+
+  const els = {
+    gpuStatusBadge: $('gpuStatusBadge'),
+    engineSelect: $('engineSelect'),
+    threadsControl: $('threadsControl'),
+    threadsRange: $('threadsRange'),
+    threadsValue: $('threadsValue'),
+    benchRateText: $('benchRateText'),
+    btnBenchmark: $('btnBenchmark'),
+
+    inputPrefix: $('inputPrefix'),
+    inputContains: $('inputContains'),
+    inputSuffix: $('inputSuffix'),
+    prevPrefix: $('prevPrefix'),
+    prevContains: $('prevContains'),
+    prevSuffix: $('prevSuffix'),
+    btnFixBase58: $('btnFixBase58'),
+
+    dictPosGroup: $('dictPosGroup'),
+    dictCategories: $('dictCategories'),
+    dictMinLen: $('dictMinLen'),
+    dictMinLenVal: $('dictMinLenVal'),
+    dictMaxLen: $('dictMaxLen'),
+    dictMaxLenVal: $('dictMaxLenVal'),
+    dictCustomWords: $('dictCustomWords'),
+    dictWordCount: $('dictWordCount'),
+    dictWordCloud: $('dictWordCloud'),
+
+    inputMask: $('inputMask'),
+    inputRegex: $('inputRegex'),
+    regexFlagSuffix: $('regexFlagSuffix'),
+
+    chkCaseSensitive: $('chkCaseSensitive'),
+    outputModeGroup: $('outputModeGroup'),
+    targetCountWrap: $('targetCountWrap'),
+    inputTargetCount: $('inputTargetCount'),
+    validationBox: $('validationBox'),
+
+    etaStrategyBadge: $('etaStrategyBadge'),
+    etaMedian: $('etaMedian'),
+    etaSummary: $('etaSummary'),
+    difficultyFill: $('difficultyFill'),
+    etaOdds: $('etaOdds'),
+    etaAttempts: $('etaAttempts'),
+    etaMean: $('etaMean'),
+    eta95: $('eta95'),
+
+    btnStartStop: $('btnStartStop'),
+    runStatus: $('runStatus'),
+    runProgressFill: $('runProgressFill'),
+    runChecked: $('runChecked'),
+    runSpeed: $('runSpeed'),
+    runElapsed: $('runElapsed'),
+    runChance: $('runChance'),
+
+    resultsCount: $('resultsCount'),
+    resultsEmpty: $('resultsEmpty'),
+    resultsList: $('resultsList'),
+    btnToggleKeys: $('btnToggleKeys'),
+    btnCopyAll: $('btnCopyAll'),
+    btnExportTxt: $('btnExportTxt'),
+    btnExportCsv: $('btnExportCsv'),
+    btnExportJson: $('btnExportJson'),
+    btnClearResults: $('btnClearResults'),
+    toast: $('toast'),
+  };
+
+  let toastTimer = null;
+  function showToast(text) {
+    els.toast.textContent = text;
+    els.toast.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => els.toast.classList.remove('show'), 2200);
+  }
+
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, (c) => ({
+      '&': '&amp;',
+      '<': '&lt;',
+      '>': '&gt;',
+      '"': '&quot;',
+      "'": '&#39;',
+    }[c]));
+  }
+
+  function formatRate(rate) {
+    if (!Number.isFinite(rate) || rate <= 0) return '—';
+    if (rate >= 1e6) return (rate / 1e6).toFixed(2) + ' М/с';
+    if (rate >= 1e3) return (rate / 1e3).toFixed(rate >= 1e4 ? 0 : 1) + ' тыс./с';
+    return Math.round(rate) + '/с';
+  }
+
+  // ==================== Build Dictionary UI ====================
+  function renderDictionaryCategories() {
+    const cats = DICT.getCategories();
+    els.dictCategories.innerHTML = '';
+    for (const cat of cats) {
+      const card = document.createElement('label');
+      const selected = state.enabledCategories.has(cat.id);
+      card.className = 'cat-card' + (selected ? ' selected' : '') + (cat.isNsfw ? ' nsfw' : '');
+      card.innerHTML =
+        '<input type="checkbox" ' + (selected ? 'checked' : '') + ' data-cat="' + escapeHtml(cat.id) + '" />' +
+        '<div class="cat-info">' +
+          '<div class="cat-title-row">' +
+            '<span class="cat-name">' + escapeHtml(cat.label) + '</span>' +
+            '<span class="cat-count">' + cat.words.length + '</span>' +
+          '</div>' +
+          '<div class="cat-desc">' + escapeHtml(cat.description) + '</div>' +
+        '</div>';
+      const chk = card.querySelector('input');
+      chk.addEventListener('change', () => {
+        if (chk.checked) state.enabledCategories.add(cat.id);
+        else state.enabledCategories.delete(cat.id);
+        card.classList.toggle('selected', chk.checked);
+        updateDictionaryPreview();
+        updateAnalysis();
+      });
+      els.dictCategories.appendChild(card);
+    }
+  }
+
+  function getActiveDictionaryWords() {
+    const customRaw = els.dictCustomWords.value || '';
+    const customWords = customRaw.split(/[\s,;]+/).filter(Boolean);
+    return DICT.getSelectedWords({
+      enabledCategories: [...state.enabledCategories],
+      minLen: state.dictMinLen,
+      maxLen: state.dictMaxLen,
+      caseSensitive: state.caseSensitive,
+      customWords,
+    });
+  }
+
+  function updateDictionaryPreview() {
+    const words = getActiveDictionaryWords();
+    els.dictWordCount.textContent = String(words.length);
+    const maxPreview = 180;
+    const shown = words.slice(0, maxPreview);
+    els.dictWordCloud.innerHTML =
+      shown.map((w) => '<span class="word-pill">' + escapeHtml(w) + '</span>').join('') +
+      (words.length > maxPreview
+        ? '<span class="word-pill">+ ещё ' + (words.length - maxPreview) + '</span>'
+        : '');
+  }
+
+  // ==================== Config & Estimator ====================
+  function getCurrentConfig() {
+    const cfg = {
+      mode: state.mode,
+      caseSensitive: state.caseSensitive,
+    };
+    if (state.mode === 'parts') {
+      cfg.prefix = els.inputPrefix.value.trim();
+      cfg.contains = els.inputContains.value.trim();
+      cfg.suffix = els.inputSuffix.value.trim();
+    } else if (state.mode === 'dictionary') {
+      cfg.dictPosition = state.dictPosition;
+      cfg.words = getActiveDictionaryWords();
+    } else if (state.mode === 'mask') {
+      cfg.mask = els.inputMask.value.trim();
+    } else if (state.mode === 'regex') {
+      cfg.regex = els.inputRegex.value.trim();
+    }
+    return cfg;
+  }
+
+  function chooseEffectiveEngine(analysis) {
+    const canGpuRun = state.bench.gpuReady && analysis.canUseGpu;
+    if (state.enginePref === 'gpu') {
+      if (canGpuRun) return 'gpu';
+      return 'cpu';
+    }
+    if (state.enginePref === 'cpu') return 'cpu';
+    // Auto: prefer GPU only if it's ready, supported for this mode, AND faster than CPU!
+    if (canGpuRun) {
+      const cpuRate = getCpuRate(analysis.gpuStrategy);
+      const gpuRate = getGpuRate(analysis.gpuStrategy);
+      if (gpuRate >= cpuRate * 0.9 || !state.bench.measured) return 'gpu';
+    }
+    return 'cpu';
+  }
+
+  function getCpuRate(strategy) {
+    const perThread = strategy === 'prefix_range'
+      ? state.bench.cpuPrefixPerThread
+      : state.bench.cpuFullPerThread;
+    return perThread * state.threads;
+  }
+
+  function getGpuRate(strategy) {
+    return strategy === 'prefix_range' ? state.bench.gpuPrefix : state.bench.gpuFull;
+  }
+
+  function updateAnatomyPreview() {
+    const pre = els.inputPrefix.value.trim();
+    const mid = els.inputContains.value.trim();
+    const suf = els.inputSuffix.value.trim();
+
+    els.prevPrefix.textContent = pre || 'начало';
+    els.prevPrefix.classList.toggle('filled', Boolean(pre));
+    els.prevContains.textContent = mid || 'внутри';
+    els.prevContains.classList.toggle('filled', Boolean(mid));
+    els.prevSuffix.textContent = suf || 'конец';
+    els.prevSuffix.classList.toggle('filled', Boolean(suf));
+  }
+
+  function updateAnalysis() {
+    updateAnatomyPreview();
+    els.regexFlagSuffix.textContent = state.caseSensitive ? '/' : '/i';
+
+    const cfg = getCurrentConfig();
+    const analysis = PATTERN.analyzeConfig(cfg);
+    state.lastAnalysis = analysis;
+
+    // Show/hide 1-click Base58 fixer button
+    els.btnFixBase58.hidden = !(state.mode === 'parts' && analysis.invalidChars && analysis.invalidChars.length > 0);
+
+    // Highlight invalid inputs
+    const checkInputBad = (el, val) => {
+      if (!val) { el.classList.remove('invalid'); return; }
+      el.classList.toggle('invalid', !B58.canMatchInBase58(val, state.caseSensitive));
+    };
+    if (state.mode === 'parts') {
+      checkInputBad(els.inputPrefix, cfg.prefix);
+      checkInputBad(els.inputContains, cfg.contains);
+      checkInputBad(els.inputSuffix, cfg.suffix);
+    }
+
+    // Messages box
+    const msgs = [];
+    for (const e of analysis.errors) {
+      msgs.push('<div class="msg msg-error">' + escapeHtml(e) + '</div>');
+    }
+    for (const w of analysis.warnings) {
+      msgs.push('<div class="msg msg-warn">' + escapeHtml(w) + '</div>');
+    }
+    if (state.enginePref === 'gpu' && !state.bench.gpuReady) {
+      msgs.push(
+        '<div class="msg msg-warn">WebGPU недоступен (' +
+          escapeHtml(state.bench.gpuError || 'используется CPU') +
+          '). Генерация автоматически пойдёт на CPU.</div>'
+      );
+    } else if (state.enginePref === 'gpu' && !analysis.canUseGpu && analysis.valid) {
+      msgs.push('<div class="msg msg-warn">Этот режим использует CPU Web Workers для полной точности.</div>');
+    }
+
+    els.validationBox.innerHTML = msgs.join('');
+    els.validationBox.hidden = msgs.length === 0;
+
+    // Effective engine & speed
+    const effEngine = chooseEffectiveEngine(analysis);
+    const rate = effEngine === 'gpu'
+      ? getGpuRate(analysis.gpuStrategy)
+      : getCpuRate(analysis.gpuStrategy);
+
+    els.benchRateText.textContent =
+      (effEngine === 'gpu' ? 'GPU ' : 'CPU×' + state.threads + ' ') + formatRate(rate);
+
+    if (!analysis.valid || analysis.probability <= 0) {
+      els.etaMedian.textContent = '—';
+      els.etaSummary.textContent = analysis.errors[0] || analysis.summary || 'Настройте условие';
+      els.etaOdds.textContent = '—';
+      els.etaAttempts.textContent = '—';
+      els.etaMean.textContent = '—';
+      els.eta95.textContent = '—';
+      els.etaStrategyBadge.textContent = 'Не задано';
+      els.difficultyFill.style.width = '0%';
+      if (!state.running) els.btnStartStop.disabled = true;
+      return;
+    }
+
+    if (!state.running) els.btnStartStop.disabled = false;
+
+    const p = analysis.probability;
+    const multiplier = state.outputMode === 'list' && state.targetCount > 1 ? state.targetCount : 1;
+    const attempts50 = (Math.LN2 / p);
+    const attemptsMean = (1 / p);
+    const attempts95 = (-Math.log(0.05) / p);
+
+    // For multiple addresses, expected total time = multiplier * mean; median ≈ multiplier * mean
+    const sec50 = multiplier === 1 ? attempts50 / rate : (attemptsMean * multiplier) / rate;
+    const secMean = (attemptsMean * multiplier) / rate;
+    const sec95 = multiplier === 1 ? attempts95 / rate : ((multiplier + 1.65 * Math.sqrt(multiplier)) * attemptsMean) / rate;
+
+    els.etaMedian.textContent = (analysis.isApproxProbability ? '~' : '') + PATTERN.formatDuration(sec50);
+    els.etaSummary.textContent =
+      analysis.summary +
+      (multiplier > 1 ? ' × ' + multiplier + ' шт.' : '') +
+      (state.outputMode === 'list' && state.targetCount === 0 ? ' (до остановки, показано на 1 шт.)' : '');
+    els.etaOdds.textContent = '1 из ' + PATTERN.formatNumber(1 / p);
+    els.etaAttempts.textContent = PATTERN.formatNumber(attempts50 * multiplier);
+    els.etaMean.textContent = PATTERN.formatDuration(secMean);
+    els.eta95.textContent = PATTERN.formatDuration(sec95);
+
+    const strategyText = effEngine === 'gpu'
+      ? (analysis.gpuStrategy === 'prefix_range' ? 'WebGPU · Fast Range' : 'WebGPU · Base58')
+      : ('CPU ×' + state.threads + (analysis.gpuStrategy === 'prefix_range' ? ' · Fast' : ''));
+    els.etaStrategyBadge.textContent = strategyText;
+
+    // Log-scale difficulty bar: 0.05s -> 0%, 10^7s -> 100%
+    const logSec = Math.log10(Math.max(0.01, sec50));
+    const pct = Math.max(4, Math.min(100, ((logSec + 2) / 9) * 100));
+    els.difficultyFill.style.width = pct.toFixed(1) + '%';
+  }
+
+  // ==================== Benchmark ====================
+  async function runBenchmarks() {
+    els.btnBenchmark.disabled = true;
+    els.benchRateText.textContent = 'замер…';
+
+    // 1. CPU single-thread micro-benchmark inside a temporary worker
+    try {
+      const cpuRes = await new Promise((resolve) => {
+        const w = new Worker('js/cpu-worker.js');
+        const timer = setTimeout(() => {
+          w.terminate();
+          resolve(null);
+        }, 4000);
+        w.onmessage = (e) => {
+          if (e.data && e.data.type === 'benchmark') {
+            clearTimeout(timer);
+            w.terminate();
+            resolve(e.data);
+          }
+        };
+        w.onerror = () => {
+          clearTimeout(timer);
+          w.terminate();
+          resolve(null);
+        };
+        w.postMessage({ type: 'benchmark', durationMs: 360 });
+      });
+      if (cpuRes) {
+        state.bench.cpuPrefixPerThread = cpuRes.ratePrefix;
+        state.bench.cpuFullPerThread = cpuRes.rateFull;
+      }
+    } catch (_) {
+      // Fallback estimate remains
+    }
+
+    // 2. WebGPU check & micro-benchmark
+    if (gpuEngine.supported) {
+      els.gpuStatusBadge.innerHTML = '<span class="dot"></span> Проверка WebGPU…';
+      try {
+        const gpuRes = await gpuEngine.benchmark();
+        if (gpuRes) {
+          state.bench.gpuReady = true;
+          state.bench.gpuPrefix = gpuRes.ratePrefix;
+          state.bench.gpuFull = gpuRes.rateFull;
+          state.bench.gpuName = gpuRes.adapterName;
+          state.bench.gpuError = null;
+          els.gpuStatusBadge.className = 'badge badge-gpu';
+          els.gpuStatusBadge.innerHTML =
+            '<span class="dot"></span> WebGPU: ' + escapeHtml(gpuRes.adapterName || 'готов');
+          els.gpuStatusBadge.title =
+            'GPU скорость: ~' + formatRate(gpuRes.ratePrefix) + ' (префикс) / ~' + formatRate(gpuRes.rateFull) + ' (полный Base58)';
+        } else {
+          state.bench.gpuReady = false;
+          state.bench.gpuError = gpuEngine.initError || 'недоступен';
+          els.gpuStatusBadge.className = 'badge badge-warn';
+          els.gpuStatusBadge.innerHTML = '<span class="dot"></span> CPU режим';
+          els.gpuStatusBadge.title = state.bench.gpuError;
+        }
+      } catch (err) {
+        state.bench.gpuReady = false;
+        state.bench.gpuError = err.message || String(err);
+        els.gpuStatusBadge.className = 'badge badge-warn';
+        els.gpuStatusBadge.innerHTML = '<span class="dot"></span> CPU режим';
+        els.gpuStatusBadge.title = state.bench.gpuError;
+      }
+    } else {
+      state.bench.gpuReady = false;
+      state.bench.gpuError = 'браузер не поддерживает WebGPU';
+      els.gpuStatusBadge.className = 'badge badge-info';
+      els.gpuStatusBadge.innerHTML = '<span class="dot"></span> CPU (нет WebGPU)';
+      els.gpuStatusBadge.title = 'Для WebGPU используйте Chrome / Edge 113+ или Safari 26+.';
+    }
+
+    state.bench.measured = true;
+    els.btnBenchmark.disabled = false;
+    updateAnalysis();
+  }
+
+  // ==================== Generation Controller ====================
+  function startGeneration() {
+    const cfg = getCurrentConfig();
+    const analysis = PATTERN.analyzeConfig(cfg);
+    if (!analysis.valid) {
+      updateAnalysis();
+      return;
+    }
+
+    state.running = true;
+    state.runStats.startedAt = performance.now();
+    state.runStats.checked = 0;
+    state.runStats.speedSamples = [];
+    state.runStats.currentProb = analysis.probability;
+    state.runStats.foundThisRun = 0;
+    state.runStats.lastUiUpdate = 0;
+
+    els.btnStartStop.textContent = 'Остановить';
+    els.btnStartStop.classList.add('running');
+    els.runStatus.hidden = false;
+    els.runChecked.textContent = '0';
+    els.runSpeed.textContent = '…';
+    els.runElapsed.textContent = '0.0 с';
+    els.runChance.textContent = '0%';
+    els.runProgressFill.style.width = '0%';
+
+    // Start live UI timer
+    clearInterval(state.runStats.timerId);
+    state.runStats.timerId = setInterval(updateRunUi, 150);
+
+    const effEngine = chooseEffectiveEngine(analysis);
+    state.activeEngine = effEngine;
+
+    if (effEngine === 'gpu') {
+      gpuEngine.start(cfg, {
+        onProgress: (checked) => {
+          state.runStats.checked += checked;
+        },
+        onFound: (result) => {
+          handleFound(result);
+        },
+      }).catch((err) => {
+        if (!state.running) return;
+        console.warn('GPU run error, falling back to CPU:', err);
+        showToast('WebGPU остановлен — переключение на CPU');
+        state.activeEngine = 'cpu';
+        startCpuWorkers(cfg);
+      });
+    } else {
+      startCpuWorkers(cfg);
+    }
+  }
+
+  function startCpuWorkers(cfg) {
+    stopCpuWorkers();
+    const count = state.threads;
+    for (let i = 0; i < count; i++) {
+      const w = new Worker('js/cpu-worker.js');
+      w.onmessage = (e) => {
+        const msg = e.data;
+        if (!msg || !state.running) return;
+        if (msg.type === 'progress') {
+          state.runStats.checked += msg.checked;
+        } else if (msg.type === 'found') {
+          handleFound(msg.result);
+        }
+      };
+      w.onerror = (err) => {
+        console.error('Worker error:', err);
+      };
+      w.postMessage({ type: 'start', config: cfg, workerId: i });
+      workers.push(w);
+    }
+  }
+
+  function stopCpuWorkers() {
+    for (const w of workers) {
+      try { w.postMessage({ type: 'stop' }); } catch (_) {}
+      w.terminate();
+    }
+    workers = [];
+  }
+
+  function stopGeneration() {
+    if (!state.running) return;
+    state.running = false;
+    clearInterval(state.runStats.timerId);
+    gpuEngine.stop();
+    stopCpuWorkers();
+    updateRunUi();
+
+    els.btnStartStop.textContent = 'Запустить генерацию';
+    els.btnStartStop.classList.remove('running');
+  }
+
+  function handleFound(result) {
+    if (!state.running) return;
+    const elapsedSec = (performance.now() - state.runStats.startedAt) / 1000;
+    const item = {
+      id: Date.now() + '-' + Math.random().toString(36).slice(2, 7),
+      address: result.address,
+      secretKey: result.secretKey,
+      matched: result.matched,
+      highlights: result.highlights || [],
+      attempts: state.runStats.checked || result.attempts,
+      elapsedSec,
+      foundAt: new Date().toISOString(),
+      revealed: state.showAllKeys,
+    };
+
+    // Deduplicate just in case
+    if (state.results.some((r) => r.address === item.address)) return;
+
+    state.results.unshift(item);
+    state.runStats.foundThisRun += 1;
+    renderResults();
+
+    const wantSingle = state.outputMode === 'single';
+    const wantLimit = state.outputMode === 'list' && state.targetCount > 0;
+    if (wantSingle || (wantLimit && state.runStats.foundThisRun >= state.targetCount)) {
+      stopGeneration();
+      showToast(wantSingle ? 'Адрес найден!' : 'Найдено: ' + state.runStats.foundThisRun + ' шт.');
+    }
+  }
+
+  function updateRunUi() {
+    const dt = Math.max(0.001, (performance.now() - state.runStats.startedAt) / 1000);
+    const checked = state.runStats.checked;
+    const speed = checked / dt;
+    const p = state.runStats.currentProb;
+    const chance = p > 0 ? (1 - Math.exp(-p * checked)) * 100 : 0;
+
+    els.runChecked.textContent = checked.toLocaleString('ru-RU');
+    els.runSpeed.textContent = formatRate(speed);
+    els.runElapsed.textContent = dt < 60 ? dt.toFixed(1) + ' с' : PATTERN.formatDuration(dt);
+    els.runChance.textContent = chance >= 99.9 ? '99.9%' : chance.toFixed(chance < 1 ? 2 : 1) + '%';
+    els.runProgressFill.style.width = Math.min(100, chance).toFixed(1) + '%';
+  }
+
+  // ==================== Results Rendering & Export ====================
+  function highlightAddressHtml(address, highlights) {
+    const body = address.slice(3);
+    if (!highlights || highlights.length === 0) {
+      return '<span class="anat-static">ak_</span>' + escapeHtml(body);
+    }
+    // Sort and merge highlight intervals
+    const ivs = highlights
+      .map((h) => [Math.max(0, h.start), Math.min(body.length, h.end)])
+      .filter(([s, e]) => e > s)
+      .sort((a, b) => a[0] - b[0]);
+    const merged = [];
+    for (const iv of ivs) {
+      if (merged.length && iv[0] <= merged[merged.length - 1][1]) {
+        merged[merged.length - 1][1] = Math.max(merged[merged.length - 1][1], iv[1]);
+      } else {
+        merged.push(iv);
+      }
+    }
+    let out = '<span class="anat-static">ak_</span>';
+    let pos = 0;
+    for (const [s, e] of merged) {
+      if (s > pos) out += escapeHtml(body.slice(pos, s));
+      out += '<span class="hl">' + escapeHtml(body.slice(s, e)) + '</span>';
+      pos = e;
+    }
+    if (pos < body.length) out += escapeHtml(body.slice(pos));
+    return out;
+  }
+
+  function renderResults() {
+    const n = state.results.length;
+    els.resultsCount.textContent = String(n);
+    els.resultsEmpty.hidden = n > 0;
+    els.btnToggleKeys.disabled = n === 0;
+    els.btnCopyAll.disabled = n === 0;
+    els.btnExportTxt.disabled = n === 0;
+    els.btnExportCsv.disabled = n === 0;
+    els.btnExportJson.disabled = n === 0;
+    els.btnClearResults.disabled = n === 0;
+    els.btnToggleKeys.textContent = state.showAllKeys ? 'Скрыть sk_' : 'Показать sk_';
+
+    els.resultsList.innerHTML = '';
+    state.results.forEach((item, idx) => {
+      const displayIdx = n - idx;
+      const div = document.createElement('div');
+      div.className = 'result-item';
+      const skText = item.revealed
+        ? escapeHtml(item.secretKey)
+        : 'sk_' + '•'.repeat(28) + escapeHtml(item.secretKey.slice(-6));
+
+      div.innerHTML =
+        '<div class="result-top">' +
+          '<div class="result-meta">' +
+            '<strong>#' + displayIdx + '</strong>' +
+            (item.matched ? '<span class="match-tag">' + escapeHtml(item.matched) + '</span>' : '') +
+            '<span>' + escapeHtml(item.elapsedSec.toFixed(2)) + ' с</span>' +
+          '</div>' +
+          '<button type="button" class="btn btn-ghost btn-sm" data-act="pair">Копировать пару</button>' +
+        '</div>' +
+        '<div class="kv-row">' +
+          '<span class="kv-key ak">ak_</span>' +
+          '<div class="kv-val">' + highlightAddressHtml(item.address, item.highlights) + '</div>' +
+          '<div class="kv-btns">' +
+            '<button type="button" class="btn btn-ghost btn-sm" data-act="ak">Копировать</button>' +
+          '</div>' +
+        '</div>' +
+        '<div class="kv-row">' +
+          '<span class="kv-key sk">sk_</span>' +
+          '<div class="kv-val' + (item.revealed ? '' : ' masked') + '">' + skText + '</div>' +
+          '<div class="kv-btns">' +
+            '<button type="button" class="btn btn-ghost btn-sm" data-act="eye">' + (item.revealed ? 'Скрыть' : 'Показать') + '</button>' +
+            '<button type="button" class="btn btn-ghost btn-sm" data-act="sk">Копировать</button>' +
+          '</div>' +
+        '</div>';
+
+      div.querySelector('[data-act="ak"]').addEventListener('click', () => copyText(item.address, 'Адрес скопирован'));
+      div.querySelector('[data-act="sk"]').addEventListener('click', () => copyText(item.secretKey, 'Приватный ключ sk_ скопирован'));
+      div.querySelector('[data-act="pair"]').addEventListener('click', () =>
+        copyText(item.address + '  ' + item.secretKey, 'Пара ak_ / sk_ скопирована')
+      );
+      div.querySelector('[data-act="eye"]').addEventListener('click', () => {
+        item.revealed = !item.revealed;
+        renderResults();
+      });
+
+      els.resultsList.appendChild(div);
+    });
+  }
+
+  async function copyText(text, okMsg) {
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast(okMsg || 'Скопировано');
+    } catch (_) {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      ta.remove();
+      showToast(okMsg || 'Скопировано');
+    }
+  }
+
+  function downloadFile(filename, content, mime) {
+    const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  // ==================== Events ====================
+  function bindEvents() {
+    // Tabs
+    document.querySelectorAll('.tab').forEach((tab) => {
+      tab.addEventListener('click', () => {
+        const mode = tab.dataset.mode;
+        state.mode = mode;
+        document.querySelectorAll('.tab').forEach((t) => {
+          const active = t === tab;
+          t.classList.toggle('active', active);
+          t.setAttribute('aria-selected', String(active));
+        });
+        document.querySelectorAll('.tab-panel').forEach((p) => {
+          p.classList.toggle('active', p.id === 'panel-' + mode);
+        });
+        if (mode === 'dictionary') updateDictionaryPreview();
+        updateAnalysis();
+      });
+    });
+
+    // Engine & threads
+    els.threadsRange.max = String(maxCores);
+    els.threadsRange.value = String(state.threads);
+    els.threadsValue.textContent = String(state.threads);
+    els.threadsRange.addEventListener('input', () => {
+      state.threads = parseInt(els.threadsRange.value, 10) || 1;
+      els.threadsValue.textContent = String(state.threads);
+      updateAnalysis();
+    });
+    els.engineSelect.addEventListener('change', () => {
+      state.enginePref = els.engineSelect.value;
+      updateAnalysis();
+    });
+    els.btnBenchmark.addEventListener('click', runBenchmarks);
+
+    // Parts inputs
+    [els.inputPrefix, els.inputContains, els.inputSuffix].forEach((el) => {
+      el.addEventListener('input', updateAnalysis);
+    });
+    els.btnFixBase58.addEventListener('click', () => {
+      els.inputPrefix.value = B58.sanitizeBase58(els.inputPrefix.value);
+      els.inputContains.value = B58.sanitizeBase58(els.inputContains.value);
+      els.inputSuffix.value = B58.sanitizeBase58(els.inputSuffix.value);
+      updateAnalysis();
+      showToast('Недопустимые символы удалены/заменены');
+    });
+
+    // Dictionary controls
+    els.dictPosGroup.querySelectorAll('.seg-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.dictPosition = btn.dataset.pos;
+        els.dictPosGroup.querySelectorAll('.seg-btn').forEach((b) => b.classList.toggle('active', b === btn));
+        updateAnalysis();
+      });
+    });
+    els.dictMinLen.addEventListener('input', () => {
+      state.dictMinLen = parseInt(els.dictMinLen.value, 10);
+      if (state.dictMinLen > state.dictMaxLen) {
+        state.dictMaxLen = state.dictMinLen;
+        els.dictMaxLen.value = String(state.dictMaxLen);
+        els.dictMaxLenVal.textContent = String(state.dictMaxLen);
+      }
+      els.dictMinLenVal.textContent = String(state.dictMinLen);
+      updateDictionaryPreview();
+      updateAnalysis();
+    });
+    els.dictMaxLen.addEventListener('input', () => {
+      state.dictMaxLen = parseInt(els.dictMaxLen.value, 10);
+      if (state.dictMaxLen < state.dictMinLen) {
+        state.dictMinLen = state.dictMaxLen;
+        els.dictMinLen.value = String(state.dictMinLen);
+        els.dictMinLenVal.textContent = String(state.dictMinLen);
+      }
+      els.dictMaxLenVal.textContent = String(state.dictMaxLen);
+      updateDictionaryPreview();
+      updateAnalysis();
+    });
+    els.dictCustomWords.addEventListener('input', () => {
+      updateDictionaryPreview();
+      updateAnalysis();
+    });
+
+    // Mask & Regex inputs
+    els.inputMask.addEventListener('input', updateAnalysis);
+    els.inputRegex.addEventListener('input', updateAnalysis);
+
+    // Preset chips
+    document.querySelectorAll('[data-preset]').forEach((chip) => {
+      chip.addEventListener('click', () => {
+        const type = chip.dataset.preset;
+        if (type === 'parts') {
+          els.inputPrefix.value = chip.dataset.prefix || '';
+          els.inputContains.value = chip.dataset.contains || '';
+          els.inputSuffix.value = chip.dataset.suffix || '';
+        } else if (type === 'mask') {
+          els.inputMask.value = chip.dataset.mask || '';
+        } else if (type === 'regex') {
+          els.inputRegex.value = chip.dataset.regex || '';
+        }
+        updateAnalysis();
+      });
+    });
+
+    // Shared options
+    els.chkCaseSensitive.addEventListener('change', () => {
+      state.caseSensitive = els.chkCaseSensitive.checked;
+      updateDictionaryPreview();
+      updateAnalysis();
+    });
+
+    els.outputModeGroup.querySelectorAll('.seg-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.outputMode = btn.dataset.out;
+        els.outputModeGroup.querySelectorAll('.seg-btn').forEach((b) => b.classList.toggle('active', b === btn));
+        els.targetCountWrap.hidden = state.outputMode !== 'list';
+        updateAnalysis();
+      });
+    });
+    els.inputTargetCount.addEventListener('input', () => {
+      const v = parseInt(els.inputTargetCount.value, 10);
+      state.targetCount = Number.isFinite(v) && v >= 0 ? Math.min(1000, v) : 0;
+      updateAnalysis();
+    });
+
+    // Start/Stop
+    els.btnStartStop.addEventListener('click', () => {
+      if (state.running) stopGeneration();
+      else startGeneration();
+    });
+
+    // Results actions
+    els.btnToggleKeys.addEventListener('click', () => {
+      state.showAllKeys = !state.showAllKeys;
+      for (const r of state.results) r.revealed = state.showAllKeys;
+      renderResults();
+    });
+    els.btnCopyAll.addEventListener('click', () => {
+      const txt = state.results.map((r) => r.address + '\t' + r.secretKey).join('\n');
+      copyText(txt, 'Скопировано пар: ' + state.results.length);
+    });
+    els.btnExportTxt.addEventListener('click', () => {
+      const txt = state.results
+        .map((r) => r.address + '  ' + r.secretKey + (r.matched ? '  # ' + r.matched : ''))
+        .join('\n');
+      downloadFile('aeternity-vanity-keys.txt', txt + '\n', 'text/plain;charset=utf-8');
+    });
+    els.btnExportCsv.addEventListener('click', () => {
+      const rows = ['address,secret_key,matched,found_at'];
+      for (const r of state.results) {
+        rows.push(
+          '"' + r.address + '","' + r.secretKey + '","' + (r.matched || '').replace(/"/g, '""') + '","' + r.foundAt + '"'
+        );
+      }
+      downloadFile('aeternity-vanity-keys.csv', rows.join('\n') + '\n', 'text/csv;charset=utf-8');
+    });
+    els.btnExportJson.addEventListener('click', () => {
+      const data = state.results.map((r) => ({
+        address: r.address,
+        secretKey: r.secretKey,
+        matched: r.matched,
+        foundAt: r.foundAt,
+      }));
+      downloadFile('aeternity-vanity-keys.json', JSON.stringify(data, null, 2) + '\n', 'application/json;charset=utf-8');
+    });
+    els.btnClearResults.addEventListener('click', () => {
+      if (state.results.length === 0) return;
+      state.results = [];
+      renderResults();
+    });
+  }
+
+  // ==================== Init ====================
+  renderDictionaryCategories();
+  updateDictionaryPreview();
+  bindEvents();
+  updateAnalysis();
+  runBenchmarks();
+})();
